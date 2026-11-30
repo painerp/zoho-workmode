@@ -115,26 +115,76 @@ pub async fn focus() -> anyhow::Result<()> {
     .await
 }
 
-/// Closes the windows, falling back to SIGTERM after 8 s; waits up to 10 s in all for the profile lock to go.
-/// A window close is a normal quit that writes the session; LibreWolf treats SIGTERM like a crash and restores
-/// only from its 15 s recovery file.
+async fn hyprctl_json(args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("hyprctl")
+        .args(args)
+        .output()
+        .await
+        .context("running hyprctl")?;
+    ensure!(
+        out.status.success(),
+        "hyprctl {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Addresses of the windows of the work browser process `pid`, from `hyprctl clients -j`.
+fn work_windows(clients_json: &str, pid: u32) -> Vec<String> {
+    let clients: Vec<serde_json::Value> = serde_json::from_str(clients_json).unwrap_or_default();
+    clients
+        .iter()
+        .filter(|c| c["class"] == APP_ID && c["pid"].as_u64() == Some(pid.into()))
+        .filter_map(|c| c["address"].as_str().map(String::from))
+        .collect()
+}
+
+/// Close only a window focus has verifiably landed on (`hyprctl activewindow -j`): should Hyprland ever ignore
+/// the window selector, a close would hit whatever the user has focused.
+fn may_close(active_json: &str, address: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(active_json)
+        .is_ok_and(|w| w["class"] == APP_ID && w["address"] == address)
+}
+
+async fn close_windows(pid: u32) -> anyhow::Result<()> {
+    for addr in work_windows(&hyprctl_json(&["clients", "-j"]).await?, pid) {
+        dispatch(&format!(r#"hl.dsp.focus({{ window = "address:{addr}" }})"#)).await?;
+        let active = hyprctl_json(&["activewindow", "-j"]).await?;
+        ensure!(
+            may_close(&active, &addr),
+            "focus did not land on work browser window {addr}"
+        );
+        dispatch(&format!(
+            r#"hl.dsp.window.close({{ window = "address:{addr}" }})"#
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Closes the windows (at 0, 2, 4, 6 s), then SIGTERM at 8 s or as soon as a close cannot be confirmed; waits up
+/// to 10 s in all for the browser to exit. A window close is a normal quit that writes the session; LibreWolf
+/// treats SIGTERM like a crash and restores only from its 15 s recovery file.
 pub async fn close(profile: &Path) -> anyhow::Result<()> {
     let Some(pid) = running_pid(profile) else {
         return Ok(());
     };
-    let close_window = format!(r#"hl.dsp.window.close({{ window = "class:^{APP_ID}$" }})"#);
+    let mut sigterm_at = 80;
     for tick in 0..100 {
         if running_pid(profile).is_none() {
             return Ok(());
         }
-        match tick {
-            // one window per dispatch
-            0 | 20 | 40 | 60 => _ = dispatch(&close_window).await,
-            // SAFETY: plain kill(2) on a pid read from the profile lock
-            80 if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 => {
-                bail!("SIGTERM to {pid}: {}", io::Error::last_os_error())
-            }
-            _ => {}
+        if tick < sigterm_at
+            && tick % 20 == 0
+            && let Err(e) = close_windows(pid).await
+        {
+            eprintln!("work browser: {e:#}; falling back to SIGTERM");
+            sigterm_at = tick;
+        }
+        // SAFETY: plain kill(2) on a pid read from the profile lock
+        if tick == sigterm_at && unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+            bail!("SIGTERM to {pid}: {}", io::Error::last_os_error());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -146,6 +196,34 @@ mod tests {
     use super::*;
     use crate::config::test_config;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn work_windows_filters_class_and_pid() {
+        let clients = r#"[{"address":"0xa","class":"workmode-browser","pid":42},
+            {"address":"0xb","class":"librewolf","pid":42},
+            {"address":"0xc","class":"workmode-browser","pid":7},
+            {"address":"0xd","class":"workmode-browser","pid":42}]"#;
+        assert_eq!(work_windows(clients, 42), vec!["0xa", "0xd"]);
+        assert!(work_windows("not json", 42).is_empty());
+    }
+
+    #[test]
+    fn may_close_only_the_confirmed_work_window() {
+        assert!(may_close(
+            r#"{"address":"0xa","class":"workmode-browser"}"#,
+            "0xa"
+        ));
+        assert!(!may_close(
+            r#"{"address":"0xa","class":"librewolf"}"#,
+            "0xa"
+        ));
+        assert!(!may_close(
+            r#"{"address":"0xb","class":"workmode-browser"}"#,
+            "0xa"
+        ));
+        assert!(!may_close("{}", "0xa"));
+        assert!(!may_close("Invalid", "0xa"));
+    }
 
     #[test]
     fn running_pid_live() {
