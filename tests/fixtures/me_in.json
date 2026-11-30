@@ -1,0 +1,1 @@
+{"data":{"id":"60001234","name":"Test User","email_id":"user@example.com","checkin_status":"1","checkin_status_text":"Remote In","checkin_time":1764486720000,"duration":20520000,"checkin_allowed":true,"status":{"code":"available","message":"Available"}}}

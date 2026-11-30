@@ -1,0 +1,881 @@
+use crate::config::Credentials;
+use crate::hours::parse_hm;
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub const PRESENCE_CODES: [&str; 5] = ["available", "busy", "away", "dnd", "invisible"];
+/// Zoho limits token refreshes, so a failed one blocks further attempts for this long.
+const AUTH_PAUSE_SECS: i64 = 600;
+
+pub struct Bases {
+    pub accounts: String,
+    pub cliq: String,
+    pub people: String,
+}
+
+impl Bases {
+    pub fn for_region(region: &str) -> Bases {
+        Bases {
+            accounts: format!("https://accounts.zoho.{region}"),
+            cliq: format!("https://cliq.zoho.{region}"),
+            people: format!("https://people.zoho.{region}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Endpoint {
+    Me,
+    Checkin,
+    Checkout,
+    StatusCurrent,
+    Statuses,
+    StatusSet,
+    Attendance,
+}
+
+impl Endpoint {
+    fn lock_secs(self) -> i64 {
+        match self {
+            Endpoint::Checkin | Endpoint::Checkout | Endpoint::Attendance => 600,
+            _ => 300,
+        }
+    }
+}
+
+#[derive(thiserror::Error, Debug, Clone, PartialEq)]
+pub enum ZohoError {
+    #[error("{0}")]
+    Auth(String),
+    #[error("rate limited until {until}")]
+    RateLimited { until: i64 },
+    #[error("{0}")]
+    Network(String),
+    #[error("{0}")]
+    Api(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeInfo {
+    pub checked_in: bool,
+    pub checkin_since: Option<i64>,
+    pub checkin_text: String,
+    pub checkin_allowed: bool,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Presence {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttendanceDay {
+    pub completed_secs: u64,
+    pub last_checkout: Option<i64>,
+}
+
+pub fn presence_label(code: &str) -> &'static str {
+    match code {
+        "available" => "Available",
+        "busy" => "Busy",
+        "away" => "Away",
+        "dnd" => "Do not disturb",
+        "invisible" => "Invisible",
+        _ => "Unknown",
+    }
+}
+
+pub struct ZohoClient {
+    http: reqwest::Client,
+    bases: Bases,
+    creds: Credentials,
+    attendance_writes: bool,
+    token: Option<(String, i64)>,
+    auth_pause: Option<(i64, String)>,
+    locks: HashMap<Endpoint, i64>,
+}
+
+fn unix_now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .expect("building the HTTP client")
+}
+
+fn network(e: reqwest::Error) -> ZohoError {
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        msg = format!("{msg}: {s}");
+        src = s.source();
+    }
+    ZohoError::Network(msg)
+}
+
+/// Responses may wrap their payload in `data`; fall back to the top level.
+fn data(v: &Value) -> &Value {
+    v.get("data").filter(|d| !d.is_null()).unwrap_or(v)
+}
+
+fn as_i64(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn as_bool(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().and_then(|n| match n {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }),
+        Value::String(s) => match s.to_lowercase().as_str() {
+            "1" | "true" | "in" => Some(true),
+            "0" | "false" | "out" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn id_of(v: &Value) -> Option<String> {
+    match v.get("id")? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn truncate(s: &str) -> String {
+    s.chars().take(300).collect()
+}
+
+pub(crate) fn parse_me(v: &Value) -> MeInfo {
+    let d = data(v);
+    let text = d
+        .get("checkin_status_text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let checked_in = as_bool(d.get("checkin_status"))
+        .unwrap_or(!text.is_empty() && !text.eq_ignore_ascii_case("out"));
+    let checkin_since = as_i64(d.get("checkin_time"))
+        .filter(|&ms| checked_in && ms > 0)
+        .map(|ms| ms / 1000);
+    let checkin_text = match (text.is_empty(), checked_in) {
+        (false, _) => text,
+        (true, true) => "In".into(),
+        (true, false) => "Out".into(),
+    };
+    MeInfo {
+        checked_in,
+        checkin_since,
+        checkin_text,
+        checkin_allowed: as_bool(d.get("checkin_allowed")).unwrap_or(true),
+    }
+}
+
+/// People reports errors in the body, often with HTTP 200.
+fn body_error(v: &Value) -> Option<String> {
+    if let Some(r) = v
+        .get("response")
+        .filter(|r| as_i64(r.get("status")) == Some(1))
+    {
+        return Some(truncate(
+            &r.get("errors")
+                .or(r.get("message"))
+                .unwrap_or(r)
+                .to_string(),
+        ));
+    }
+    ["errors", "error"]
+        .iter()
+        .find_map(|k| v.get(*k).filter(|e| !e.is_null()))
+        .map(|e| truncate(&e.to_string()))
+}
+
+fn parse_local(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let dt = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    Some(dt.and_local_timezone(Local).earliest()?.timestamp())
+}
+
+async fn token_request(
+    http: &reqwest::Client,
+    bases: &Bases,
+    form: &[(&str, &str)],
+) -> Result<Value, ZohoError> {
+    let resp = http
+        .post(format!("{}/oauth/v2/token", bases.accounts))
+        .form(form)
+        .send()
+        .await
+        .map_err(network)?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(network)?;
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() || v.get("error").is_some() || !v.is_object() {
+        // only Zoho's error code and description: the body of a failed token call carries no secrets, the request does
+        let code = v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no error code");
+        let desc = v
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Err(ZohoError::Auth(
+            format!(
+                "token request failed (HTTP {}): {code} {desc}",
+                status.as_u16()
+            )
+            .trim()
+            .to_string(),
+        ));
+    }
+    Ok(v)
+}
+
+pub async fn exchange_grant(
+    bases: &Bases,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+) -> Result<String, ZohoError> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+        ("code", code),
+    ];
+    let v = token_request(&http_client(), bases, &form).await?;
+    v.get("refresh_token")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| {
+            ZohoError::Auth(
+                "token response has no refresh_token (grant code used or expired?)".into(),
+            )
+        })
+}
+
+impl ZohoClient {
+    pub fn new(bases: Bases, creds: Credentials, attendance_writes: bool) -> Self {
+        ZohoClient {
+            http: http_client(),
+            bases,
+            creds,
+            attendance_writes,
+            token: None,
+            auth_pause: None,
+            locks: HashMap::new(),
+        }
+    }
+
+    pub fn reset_auth(&mut self) {
+        self.auth_pause = None;
+    }
+
+    pub fn locked_until(&self, ep: Endpoint, now: i64) -> Option<i64> {
+        self.locks.get(&ep).copied().filter(|&until| until > now)
+    }
+
+    async fn token(&mut self, force: bool) -> Result<String, ZohoError> {
+        let now = unix_now();
+        if let Some((t, expires)) = &self.token
+            && !force
+            && expires - 300 > now
+        {
+            return Ok(t.clone());
+        }
+        if let Some((until, msg)) = &self.auth_pause
+            && *until > now
+        {
+            return Err(ZohoError::Auth(msg.clone()));
+        }
+        let c = &self.creds;
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", c.refresh_token.as_str()),
+            ("client_id", c.client_id.as_str()),
+            ("client_secret", c.client_secret.as_str()),
+        ];
+        match token_request(&self.http, &self.bases, &form).await {
+            Ok(v) => {
+                let Some(t) = v.get("access_token").and_then(Value::as_str) else {
+                    return Err(ZohoError::Auth("token response has no access_token".into()));
+                };
+                let expires = now + as_i64(v.get("expires_in")).unwrap_or(3600);
+                self.token = Some((t.to_string(), expires));
+                Ok(t.to_string())
+            }
+            Err(ZohoError::Auth(msg)) => {
+                self.token = None;
+                self.auth_pause = Some((now + AUTH_PAUSE_SECS, msg.clone()));
+                Err(ZohoError::Auth(msg))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn call(
+        &mut self,
+        ep: Endpoint,
+        method: Method,
+        url: String,
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> Result<Value, ZohoError> {
+        if let Some(until) = self.locked_until(ep, unix_now()) {
+            return Err(ZohoError::RateLimited { until });
+        }
+        let mut token = self.token(false).await?;
+        let mut retried = false;
+        loop {
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .query(query)
+                .header("Authorization", format!("Zoho-oauthtoken {token}"));
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let resp = req.send().await.map_err(network)?;
+            let status = resp.status();
+            let text = resp.text().await.map_err(network)?;
+            if status == StatusCode::UNAUTHORIZED && !retried {
+                retried = true;
+                token = self.token(true).await?;
+                continue;
+            }
+            return self.check(ep, status, &text);
+        }
+    }
+
+    fn check(&mut self, ep: Endpoint, status: StatusCode, text: &str) -> Result<Value, ZohoError> {
+        let parsed: Option<Value> = if text.trim().is_empty() {
+            Some(Value::Null)
+        } else {
+            serde_json::from_str(text).ok()
+        };
+        let err = match (&parsed, status.is_success()) {
+            (Some(v), true) => body_error(v),
+            (None, true) => Some(format!("unexpected non-JSON response: {}", truncate(text))),
+            (Some(v), false) => Some(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string())
+            )),
+            (None, false) => Some(format!("HTTP {}: {}", status.as_u16(), truncate(text))),
+        };
+        let Some(msg) = err else {
+            return Ok(parsed.unwrap_or(Value::Null));
+        };
+        if status == StatusCode::TOO_MANY_REQUESTS || msg.to_lowercase().contains("limit") {
+            let until = unix_now() + ep.lock_secs();
+            self.locks.insert(ep, until);
+            return Err(ZohoError::RateLimited { until });
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            self.token = None;
+            return Err(ZohoError::Auth(msg));
+        }
+        Err(ZohoError::Api(msg))
+    }
+
+    /// The raw JSON of one read call; refuses every endpoint that writes.
+    pub async fn raw_get(
+        &mut self,
+        ep: Endpoint,
+        day: Option<NaiveDate>,
+    ) -> Result<Value, ZohoError> {
+        let cliq = &self.bases.cliq;
+        let (url, query) = match ep {
+            Endpoint::Me => (
+                format!("{cliq}/api/v2/me"),
+                vec![("source", "remote_tools".to_string())],
+            ),
+            Endpoint::StatusCurrent => (format!("{cliq}/api/v2/statuses/current"), vec![]),
+            Endpoint::Statuses => (format!("{cliq}/api/v2/statuses"), vec![]),
+            Endpoint::Attendance => {
+                let day = day.unwrap_or_else(|| Local::now().date_naive());
+                (
+                    format!(
+                        "{}/people/api/attendance/getAttendanceEntries",
+                        self.bases.people
+                    ),
+                    vec![
+                        ("date", day.format("%Y-%m-%d").to_string()),
+                        ("dateFormat", "yyyy-MM-dd".to_string()),
+                    ],
+                )
+            }
+            _ => return Err(ZohoError::Api(format!("{ep:?} is not a read endpoint"))),
+        };
+        self.call(ep, Method::GET, url, &query, None).await
+    }
+
+    pub async fn me(&mut self) -> Result<MeInfo, ZohoError> {
+        let v = self.raw_get(Endpoint::Me, None).await?;
+        let d = data(&v);
+        if d.get("checkin_status").is_none() && d.get("checkin_status_text").is_none() {
+            return Err(ZohoError::Api("me: response has no checkin_status".into()));
+        }
+        Ok(parse_me(&v))
+    }
+
+    async fn attendance_write(&mut self, ep: Endpoint, action: &str) -> Result<(), ZohoError> {
+        if !self.attendance_writes {
+            return Err(ZohoError::Api("attendance writes are disabled".into()));
+        }
+        let url = format!("{}/api/v2/me/{action}", self.bases.cliq);
+        self.call(ep, Method::PUT, url, &[], None).await.map(drop)
+    }
+
+    pub async fn checkin(&mut self) -> Result<(), ZohoError> {
+        self.attendance_write(Endpoint::Checkin, "checkin").await
+    }
+
+    pub async fn checkout(&mut self) -> Result<(), ZohoError> {
+        self.attendance_write(Endpoint::Checkout, "checkout").await
+    }
+
+    pub async fn presence(&mut self) -> Result<Presence, ZohoError> {
+        let v = self.raw_get(Endpoint::StatusCurrent, None).await?;
+        let d = data(&v);
+        let Some(code) = d.get("code").and_then(Value::as_str) else {
+            return Err(ZohoError::Api(
+                "statuses/current: response has no code".into(),
+            ));
+        };
+        let message = d
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(presence_label(code));
+        Ok(Presence {
+            code: code.to_string(),
+            message: message.to_string(),
+        })
+    }
+
+    pub async fn set_presence(&mut self, code: &str) -> Result<(), ZohoError> {
+        if !PRESENCE_CODES.contains(&code) {
+            return Err(ZohoError::Api(format!(
+                "unknown presence code {code:?} (use {})",
+                PRESENCE_CODES.join(", ")
+            )));
+        }
+        let label = presence_label(code);
+        let list = self.raw_get(Endpoint::Statuses, None).await?;
+        let saved = data(&list)
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|s| s.get("message").and_then(Value::as_str) == Some(label))
+            })
+            .and_then(id_of);
+        let id = match saved {
+            Some(id) => id,
+            None => {
+                let url = format!("{}/api/v2/statuses", self.bases.cliq);
+                let created = self
+                    .call(
+                        Endpoint::Statuses,
+                        Method::POST,
+                        url,
+                        &[],
+                        Some(json!({"code": code, "message": label})),
+                    )
+                    .await?;
+                id_of(data(&created))
+                    .ok_or_else(|| ZohoError::Api("created status has no id".into()))?
+            }
+        };
+        let url = format!("{}/api/v2/statuses/{id}/set", self.bases.cliq);
+        self.call(Endpoint::StatusSet, Method::PUT, url, &[], None)
+            .await
+            .map(drop)
+    }
+
+    pub async fn attendance_day(&mut self, day: NaiveDate) -> Result<AttendanceDay, ZohoError> {
+        let v = self.raw_get(Endpoint::Attendance, Some(day)).await?;
+        let d = data(&v);
+        let field = |k: &str| d.get(k).and_then(Value::as_str);
+        Ok(AttendanceDay {
+            completed_secs: field("totalHrs").and_then(parse_hm).unwrap_or(0),
+            last_checkout: field("lastOut").and_then(parse_local),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, body_string_contains, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ME_IN: &str = include_str!("../tests/fixtures/me_in.json");
+    const ME_OUT: &str = include_str!("../tests/fixtures/me_out.json");
+    const STATUSES: &str = include_str!("../tests/fixtures/statuses.json");
+    const STATUS_CREATED: &str = include_str!("../tests/fixtures/status_created.json");
+    const ATTENDANCE: &str = include_str!("../tests/fixtures/attendance_day.json");
+    const TOKEN: &str = include_str!("../tests/fixtures/token.json");
+
+    fn body(s: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(s, "application/json")
+    }
+    fn unix_now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+    fn creds() -> Credentials {
+        Credentials {
+            client_id: "cid".into(),
+            client_secret: "csecret".into(),
+            refresh_token: "rtoken".into(),
+        }
+    }
+    fn client(server: &MockServer, writes: bool) -> ZohoClient {
+        let u = server.uri();
+        ZohoClient::new(
+            Bases {
+                accounts: u.clone(),
+                cliq: u.clone(),
+                people: u,
+            },
+            creds(),
+            writes,
+        )
+    }
+    async fn server_with_token() -> MockServer {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/v2/token"))
+            .respond_with(body(TOKEN))
+            .mount(&s)
+            .await;
+        s
+    }
+    async fn hits(s: &MockServer, p: &str) -> usize {
+        s.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == p)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn me_parses_checked_in() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .and(query_param("source", "remote_tools"))
+            .respond_with(body(ME_IN))
+            .mount(&s)
+            .await;
+        let me = client(&s, true).me().await.unwrap();
+        assert!(me.checked_in);
+        assert_eq!(me.checkin_since, Some(1764486720));
+        assert_eq!(me.checkin_text, "Remote In");
+        assert!(me.checkin_allowed);
+        let reqs = s.received_requests().await.unwrap();
+        let me_req = reqs.iter().find(|r| r.url.path() == "/api/v2/me").unwrap();
+        assert_eq!(
+            me_req.headers.get("authorization").unwrap(),
+            "Zoho-oauthtoken 1000.test-access-token"
+        );
+    }
+
+    #[tokio::test]
+    async fn me_parses_out() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(body(ME_OUT))
+            .mount(&s)
+            .await;
+        let me = client(&s, true).me().await.unwrap();
+        assert!(!me.checked_in);
+        assert_eq!(me.checkin_since, None);
+    }
+
+    #[test]
+    fn checked_in_status_variants() {
+        let cases = [
+            (json!({"checkin_status": true}), true),
+            (json!({"checkin_status": "1"}), true),
+            (json!({"checkin_status": "IN"}), true),
+            (json!({"checkin_status": "false"}), false),
+            (
+                json!({"checkin_status": "out", "checkin_status_text": "Remote In"}),
+                false,
+            ),
+            (
+                json!({"checkin_status": "weird", "checkin_status_text": "Remote In"}),
+                true,
+            ),
+            (json!({"checkin_status_text": "Out"}), false),
+            (json!({}), false),
+        ];
+        for (v, want) in cases {
+            assert_eq!(parse_me(&v).checked_in, want, "{v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_refreshed_once_on_401() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(body(ME_IN))
+            .mount(&s)
+            .await;
+        assert!(client(&s, true).me().await.is_ok());
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_is_auth_error() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/v2/token"))
+            .respond_with(body(r#"{"error":"invalid_code"}"#))
+            .mount(&s)
+            .await;
+        assert!(matches!(
+            client(&s, true).me().await,
+            Err(ZohoError::Auth(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_locks_endpoint() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&s)
+            .await;
+        let mut c = client(&s, true);
+        let before = unix_now();
+        let Err(ZohoError::RateLimited { until }) = c.me().await else {
+            panic!("expected RateLimited")
+        };
+        assert!(
+            (before + 300..=unix_now() + 300).contains(&until),
+            "{until}"
+        );
+        assert_eq!(c.locked_until(Endpoint::Me, unix_now()), Some(until));
+        assert!(matches!(c.me().await, Err(ZohoError::RateLimited { .. })));
+        assert_eq!(hits(&s, "/api/v2/me").await, 1);
+    }
+
+    #[tokio::test]
+    async fn checkin_lock_is_ten_minutes() {
+        let s = server_with_token().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v2/me/checkin"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&s)
+            .await;
+        let before = unix_now();
+        let Err(ZohoError::RateLimited { until }) = client(&s, true).checkin().await else {
+            panic!("expected RateLimited")
+        };
+        assert!(
+            (before + 600..=unix_now() + 600).contains(&until),
+            "{until}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_presence_uses_saved_status() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/statuses"))
+            .respond_with(body(STATUSES))
+            .mount(&s)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v2/statuses/7/set"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statuses"))
+            .respond_with(body(STATUS_CREATED))
+            .expect(0)
+            .mount(&s)
+            .await;
+        client(&s, true).set_presence("busy").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_presence_creates_missing_status() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/statuses"))
+            .respond_with(body(STATUSES))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statuses"))
+            .and(body_json(json!({"code":"dnd","message":"Do not disturb"})))
+            .respond_with(body(STATUS_CREATED))
+            .expect(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v2/statuses/42/set"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s)
+            .await;
+        client(&s, true).set_presence("dnd").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_presence_rejects_unknown_code() {
+        let s = server_with_token().await;
+        assert!(matches!(
+            client(&s, true).set_presence("lunch").await,
+            Err(ZohoError::Api(_))
+        ));
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attendance_parses_total() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getAttendanceEntries"))
+            .and(query_param("date", "2026-11-30"))
+            .and(query_param("dateFormat", "yyyy-MM-dd"))
+            .respond_with(body(ATTENDANCE))
+            .mount(&s)
+            .await;
+        let day = client(&s, true)
+            .attendance_day(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(day.completed_secs, 12600);
+        assert_eq!(
+            day.last_checkout,
+            Some(
+                Local
+                    .with_ymd_and_hms(2026, 11, 30, 17, 4, 0)
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+        let reqs = s.received_requests().await.unwrap();
+        let req = reqs
+            .iter()
+            .find(|r| r.url.path().ends_with("getAttendanceEntries"))
+            .unwrap();
+        assert!(!req.url.query_pairs().any(|(k, _)| k == "emailId"));
+    }
+
+    #[tokio::test]
+    async fn attendance_body_error_is_rate_limit() {
+        let s = server_with_token().await;
+        let err = r#"{"response":{"message":"Error occurred","status":1,"errors":{"code":7300,"message":"API call limit exceeded, try later"}}}"#;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getAttendanceEntries"))
+            .respond_with(body(err))
+            .mount(&s)
+            .await;
+        let before = unix_now();
+        let r = client(&s, true)
+            .attendance_day(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap())
+            .await;
+        let Err(ZohoError::RateLimited { until }) = r else {
+            panic!("expected RateLimited, got {r:?}")
+        };
+        assert!(
+            (before + 600..=unix_now() + 600).contains(&until),
+            "{until}"
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_disabled_sends_nothing() {
+        let s = server_with_token().await;
+        let mut c = client(&s, false);
+        assert!(
+            matches!(c.checkin().await, Err(ZohoError::Api(m)) if m == "attendance writes are disabled")
+        );
+        assert!(matches!(c.checkout().await, Err(ZohoError::Api(_))));
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auth_failure_pauses_refresh() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/v2/token"))
+            .respond_with(body(r#"{"error":"invalid_client"}"#))
+            .mount(&s)
+            .await;
+        let mut c = client(&s, true);
+        assert!(matches!(c.me().await, Err(ZohoError::Auth(_))));
+        assert!(matches!(c.me().await, Err(ZohoError::Auth(_))));
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 1);
+        c.reset_auth();
+        assert!(matches!(c.me().await, Err(ZohoError::Auth(_))));
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 2);
+    }
+
+    #[tokio::test]
+    async fn exchange_grant_returns_refresh_token() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/v2/token"))
+            .and(body_string_contains("grant_type=authorization_code"))
+            .and(body_string_contains("code=1000.grant"))
+            .respond_with(body(
+                r#"{"access_token":"a","refresh_token":"1000.refresh","expires_in":3600}"#,
+            ))
+            .mount(&s)
+            .await;
+        let u = s.uri();
+        let bases = Bases {
+            accounts: u.clone(),
+            cliq: u.clone(),
+            people: u,
+        };
+        assert_eq!(
+            exchange_grant(&bases, "cid", "csecret", "1000.grant")
+                .await
+                .unwrap(),
+            "1000.refresh"
+        );
+    }
+}
