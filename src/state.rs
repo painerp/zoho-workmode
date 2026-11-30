@@ -1,0 +1,351 @@
+pub use crate::hours::Hours;
+pub use crate::zoho::Presence;
+use crate::zoho::{ZohoError, presence_label};
+use chrono::{Local, TimeZone};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct State {
+    pub daemon_running: bool,
+    pub checked_in: bool,
+    pub checkin_since: Option<i64>,
+    pub checkin_text: String,
+    pub checkin_allowed: bool,
+    pub attendance_writes: bool,
+    pub last_checkout: Option<i64>,
+    pub presence: Option<Presence>,
+    pub hours: Hours,
+    pub browser_running: bool,
+    pub last_sync: Option<i64>,
+    pub rate_limited_until: Option<i64>,
+    pub error: Option<ErrorInfo>,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct ErrorInfo {
+    pub kind: String,
+    pub message: String,
+}
+
+/// Changes the daemon caused itself: value + deadline (epoch s). Own start/stop may also change the presence
+/// (Cliq's check-in preference), hence `presence_quiet_until`.
+#[derive(Default, Clone, Debug)]
+pub struct Expected {
+    pub checked_in: Option<(bool, i64)>,
+    pub presence: Option<(String, i64)>,
+    pub presence_quiet_until: i64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+}
+
+fn notice(title: &str, body: impl Into<String>) -> Notice {
+    Notice {
+        title: title.into(),
+        body: body.into(),
+    }
+}
+
+pub fn notices(
+    prev: Option<&State>,
+    next: &State,
+    expected: &Expected,
+    now: i64,
+    fmt_time: impl Fn(i64) -> String,
+) -> Vec<Notice> {
+    let Some(prev) = prev else { return vec![] };
+    let mut out = vec![];
+    let own_checkin = expected
+        .checked_in
+        .is_some_and(|(v, deadline)| v == next.checked_in && now <= deadline);
+    if prev.checked_in != next.checked_in && !own_checkin {
+        out.push(match (next.checked_in, next.checkin_since) {
+            (true, Some(t)) => notice(
+                "Checked in elsewhere",
+                format!("{} since {}", next.checkin_text, fmt_time(t)),
+            ),
+            (true, None) => notice("Checked in elsewhere", next.checkin_text.clone()),
+            (false, _) => notice("Checked out elsewhere", "Work mode is off"),
+        });
+    }
+    if let (Some(a), Some(b)) = (&prev.presence, &next.presence)
+        && a.code != b.code
+    {
+        let own = expected
+            .presence
+            .as_ref()
+            .is_some_and(|(code, deadline)| *code == b.code && now <= *deadline);
+        if !own && now >= expected.presence_quiet_until {
+            let label = presence_label(&b.code);
+            out.push(notice(
+                "Status changed elsewhere",
+                if label == "Unknown" {
+                    b.message.as_str()
+                } else {
+                    label
+                },
+            ));
+        }
+    }
+    out
+}
+
+pub fn error_info(e: &ZohoError) -> ErrorInfo {
+    let (kind, message) = match e {
+        ZohoError::Auth(m) => ("auth", m.clone()),
+        ZohoError::RateLimited { until } => {
+            let at = Local
+                .timestamp_opt(*until, 0)
+                .single()
+                .map_or("later".into(), |t| t.format("%H:%M").to_string());
+            ("rate_limited", format!("Zoho blocks requests until {at}"))
+        }
+        ZohoError::Network(m) => ("network", m.clone()),
+        ZohoError::Api(m) => ("api", m.clone()),
+    };
+    ErrorInfo {
+        kind: kind.into(),
+        message,
+    }
+}
+
+pub fn error_notice(e: &ErrorInfo) -> Notice {
+    let title = match e.kind.as_str() {
+        "auth" => "Work mode: Zoho login failed",
+        "rate_limited" => "Work mode: rate limited",
+        "checkin_not_allowed" => "Work mode: check-in not allowed",
+        "network" => "Work mode: Zoho unreachable",
+        _ => "Work mode: Zoho error",
+    };
+    notice(title, e.message.clone())
+}
+
+/// One notice per error kind while any source still has it unresolved; an error is resolved only by a success
+/// of the same source. `network` counts from the 2nd failure in a row (Wi-Fi comes up late after resume).
+#[derive(Default)]
+pub struct ErrorLatch {
+    notified: HashSet<(String, String)>,
+    network_failures: HashMap<String, u32>,
+}
+
+impl ErrorLatch {
+    pub fn on_error(&mut self, source: &str, e: &ErrorInfo) -> Option<Notice> {
+        if e.kind == "network" {
+            let n = self.network_failures.entry(source.to_string()).or_default();
+            *n += 1;
+            if *n < 2 {
+                return None;
+            }
+        } else {
+            self.network_failures.remove(source);
+        }
+        let kind_known = self.notified.iter().any(|(_, k)| *k == e.kind);
+        let new = self.notified.insert((source.to_string(), e.kind.clone()));
+        (new && !kind_known).then(|| error_notice(e))
+    }
+
+    pub fn on_success(&mut self, source: &str) {
+        self.notified.retain(|(s, _)| s != source);
+        self.network_failures.remove(source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    use serde_json::json;
+
+    const NOW: i64 = 1764507240;
+
+    fn hm(t: i64) -> String {
+        Local
+            .timestamp_opt(t, 0)
+            .unwrap()
+            .format("%H:%M")
+            .to_string()
+    }
+    fn at_0812() -> i64 {
+        Local
+            .with_ymd_and_hms(2026, 11, 30, 8, 12, 0)
+            .unwrap()
+            .timestamp()
+    }
+    fn sample() -> State {
+        State {
+            daemon_running: true,
+            checked_in: true,
+            checkin_since: Some(1764486720),
+            checkin_text: "Remote In".into(),
+            checkin_allowed: true,
+            attendance_writes: true,
+            last_checkout: None,
+            presence: Some(Presence {
+                code: "available".into(),
+                message: "Available".into(),
+            }),
+            hours: Hours {
+                today_secs: 20520,
+                week_secs: 83520,
+                daily_target_secs: 28800,
+                weekly_target_secs: 144000,
+                workday: true,
+            },
+            browser_running: true,
+            last_sync: Some(1764507240),
+            rate_limited_until: None,
+            error: None,
+        }
+    }
+    fn out() -> State {
+        State {
+            checked_in: false,
+            checkin_since: None,
+            checkin_text: "Out".into(),
+            ..sample()
+        }
+    }
+    fn in_since_0812() -> State {
+        State {
+            checkin_since: Some(at_0812()),
+            ..sample()
+        }
+    }
+    fn none() -> Expected {
+        Expected::default()
+    }
+    fn titles(v: &[Notice]) -> Vec<(&str, &str)> {
+        v.iter()
+            .map(|n| (n.title.as_str(), n.body.as_str()))
+            .collect()
+    }
+    fn err(kind: &str) -> ErrorInfo {
+        ErrorInfo {
+            kind: kind.into(),
+            message: "boom".into(),
+        }
+    }
+
+    #[test]
+    fn first_poll_never_notifies() {
+        assert!(notices(None, &sample(), &none(), NOW, hm).is_empty());
+    }
+
+    #[test]
+    fn checkin_elsewhere_notifies() {
+        let n = notices(Some(&out()), &in_since_0812(), &none(), NOW, hm);
+        assert_eq!(
+            titles(&n),
+            vec![("Checked in elsewhere", "Remote In since 08:12")]
+        );
+    }
+
+    #[test]
+    fn own_checkin_is_silent() {
+        let exp = Expected {
+            checked_in: Some((true, NOW + 120)),
+            ..none()
+        };
+        assert!(notices(Some(&out()), &in_since_0812(), &exp, NOW, hm).is_empty());
+    }
+
+    #[test]
+    fn expired_expectation_notifies() {
+        let exp = Expected {
+            checked_in: Some((true, NOW - 1)),
+            ..none()
+        };
+        assert_eq!(
+            notices(Some(&out()), &in_since_0812(), &exp, NOW, hm).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn checkout_elsewhere_notifies() {
+        let n = notices(Some(&sample()), &out(), &none(), NOW, hm);
+        assert_eq!(
+            titles(&n),
+            vec![("Checked out elsewhere", "Work mode is off")]
+        );
+    }
+
+    #[test]
+    fn presence_elsewhere_notifies() {
+        let next = State {
+            presence: Some(Presence {
+                code: "dnd".into(),
+                message: "Do not disturb".into(),
+            }),
+            ..sample()
+        };
+        let n = notices(Some(&sample()), &next, &none(), NOW, hm);
+        assert_eq!(
+            titles(&n),
+            vec![("Status changed elsewhere", "Do not disturb")]
+        );
+    }
+
+    #[test]
+    fn hours_tick_is_silent() {
+        let mut next = sample();
+        next.hours.today_secs += 60;
+        assert!(notices(Some(&sample()), &next, &none(), NOW, hm).is_empty());
+    }
+
+    #[test]
+    fn error_notifies_once_until_same_source_succeeds() {
+        let mut l = ErrorLatch::default();
+        let rl = err("rate_limited");
+        assert!(l.on_error("me", &rl).is_some());
+        l.on_success("presence");
+        assert!(l.on_error("me", &rl).is_none());
+        l.on_success("me");
+        assert!(l.on_error("me", &rl).is_some());
+    }
+
+    #[test]
+    fn network_needs_two_failures() {
+        let mut l = ErrorLatch::default();
+        let net = err("network");
+        assert!(l.on_error("me", &net).is_none());
+        let n = l.on_error("me", &net).unwrap();
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str()),
+            ("Work mode: Zoho unreachable", "boom")
+        );
+        assert!(l.on_error("me", &net).is_none());
+        // a second source failing the same way does not notify again
+        assert!(l.on_error("presence", &net).is_none());
+        assert!(l.on_error("presence", &net).is_none());
+    }
+
+    #[test]
+    fn presence_change_after_own_start_is_silent() {
+        let next = State {
+            presence: Some(Presence {
+                code: "busy".into(),
+                message: "Busy".into(),
+            }),
+            ..sample()
+        };
+        let exp = Expected {
+            presence_quiet_until: NOW + 120,
+            ..none()
+        };
+        assert!(notices(Some(&sample()), &next, &exp, NOW, hm).is_empty());
+    }
+
+    #[test]
+    fn state_serializes_contract_shape() {
+        let want = json!({"daemon_running":true,"checked_in":true,"checkin_since":1764486720,"checkin_text":"Remote In",
+           "checkin_allowed":true,"attendance_writes":true,"last_checkout":null,"presence":{"code":"available","message":"Available"},
+           "hours":{"today_secs":20520,"week_secs":83520,"daily_target_secs":28800,"weekly_target_secs":144000,"workday":true},
+           "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null});
+        assert_eq!(serde_json::to_value(sample()).unwrap(), want);
+    }
+}
