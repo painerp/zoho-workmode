@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod hours;

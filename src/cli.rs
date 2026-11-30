@@ -1,0 +1,417 @@
+use crate::browser;
+use crate::config::{Config, Credentials};
+use crate::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
+use crate::ipc::{self, Request};
+use crate::state::Notice;
+use crate::zoho::{self, Bases, Endpoint, PRESENCE_CODES, ZohoClient};
+use anyhow::{Context, bail};
+use chrono::{Local, NaiveDate, TimeZone};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::Value;
+use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+#[derive(Parser)]
+#[command(
+    name = "workmode",
+    version,
+    about = "Zoho Cliq check-in, presence and work hours, polled by one daemon"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the daemon, the only process that talks to Zoho
+    Daemon {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Show the current state
+    Status {
+        /// Print the state as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check in and open the work browser
+    Start,
+    /// Check out and close the work browser
+    Stop,
+    /// Set the Cliq presence
+    Presence {
+        #[arg(value_parser = PRESENCE_CODES)]
+        code: String,
+    },
+    /// Open, focus or close the work browser
+    Browser { action: BrowserAction },
+    /// Poll Zoho now
+    Refresh,
+    /// Print the state as one JSON line now and on every change
+    Watch,
+    /// Exchange a Self Client grant code for a refresh token (asks for the client secret on stdin)
+    Auth {
+        #[arg(long, default_value = "eu")]
+        region: String,
+        #[arg(long)]
+        client_id: String,
+        grant_code: String,
+    },
+    /// Print the raw Zoho JSON of one read call, bypassing the daemon
+    Raw {
+        what: RawWhat,
+        /// Day for `attendance` (default today)
+        date: Option<NaiveDate>,
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BrowserAction {
+    Open,
+    Focus,
+    Close,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RawWhat {
+    Me,
+    Status,
+    Statuses,
+    Attendance,
+}
+
+/// Exit code 0 on success; otherwise the message on stderr and 1.
+pub async fn main() -> std::process::ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let action = match cli.cmd {
+        Cmd::Daemon { config } => return run_daemon(&config).await,
+        Cmd::Status { json } => return status(json).await,
+        Cmd::Watch => {
+            // returns only once stdout is gone, i.e. the consumer quit
+            watch_loop(&ipc::socket_path(), &mut tokio::io::stdout()).await;
+            return Ok(());
+        }
+        Cmd::Auth {
+            region,
+            client_id,
+            grant_code,
+        } => return auth(&region, &client_id, &grant_code).await,
+        Cmd::Raw { what, date, config } => return raw(what, date, &config).await,
+        Cmd::Start => Request::Start,
+        Cmd::Stop => Request::Stop,
+        Cmd::Presence { code } => Request::Presence { code },
+        Cmd::Browser { action } => {
+            let action = match action {
+                BrowserAction::Open => "open",
+                BrowserAction::Focus => "focus",
+                BrowserAction::Close => "close",
+            };
+            Request::Browser {
+                action: action.into(),
+            }
+        }
+        Cmd::Refresh => Request::Refresh,
+    };
+    request(&action).await.map(drop)
+}
+
+/// The state from an `ok` reply; the daemon's message as the error otherwise.
+async fn request(req: &Request) -> anyhow::Result<Value> {
+    let path = ipc::socket_path();
+    let reply = ipc::call(&path, req)
+        .await
+        .context("is the workmode daemon running?")?;
+    if reply["ok"] != true {
+        bail!(
+            "{}",
+            reply["error"]
+                .as_str()
+                .unwrap_or("the daemon sent no error message")
+        );
+    }
+    Ok(reply["state"].clone())
+}
+
+async fn status(json: bool) -> anyhow::Result<()> {
+    let state = request(&Request::Status).await?;
+    println!(
+        "{}",
+        if json {
+            state.to_string()
+        } else {
+            status_line(&state)
+        }
+    );
+    Ok(())
+}
+
+fn hm(secs: &Value) -> String {
+    let s = secs.as_u64().unwrap_or(0);
+    format!("{}:{:02}", s / 3600, s % 3600 / 60)
+}
+
+fn clock(t: &Value) -> Option<String> {
+    Some(
+        Local
+            .timestamp_opt(t.as_i64()?, 0)
+            .single()?
+            .format("%H:%M")
+            .to_string(),
+    )
+}
+
+/// e.g. `Remote In since 08:12 · Available · today 5:42/8:00 · week 23:12/40:00`
+pub fn status_line(s: &Value) -> String {
+    let text = s["checkin_text"].as_str().unwrap_or("");
+    let checkin = match (s["last_sync"].is_null(), s["checked_in"] == true) {
+        (true, _) => "not synced yet".to_string(),
+        (false, true) => {
+            clock(&s["checkin_since"]).map_or(text.to_string(), |t| format!("{text} since {t}"))
+        }
+        (false, false) => clock(&s["last_checkout"])
+            .map_or("Out".to_string(), |t| format!("Out (last check-out {t})")),
+    };
+    let h = &s["hours"];
+    let today = match h["workday"] == true {
+        true => format!(
+            "today {}/{}",
+            hm(&h["today_secs"]),
+            hm(&h["daily_target_secs"])
+        ),
+        false => format!("today {}", hm(&h["today_secs"])),
+    };
+    let mut parts = vec![
+        checkin,
+        s["presence"]["message"]
+            .as_str()
+            .unwrap_or("presence unknown")
+            .to_string(),
+        today,
+        format!(
+            "week {}/{}",
+            hm(&h["week_secs"]),
+            hm(&h["weekly_target_secs"])
+        ),
+    ];
+    if let Some(m) = s["error"]["message"].as_str() {
+        parts.push(format!("error: {m}"));
+    }
+    parts.join(" · ")
+}
+
+async fn emit(out: &mut (impl AsyncWrite + Unpin), line: &str) -> io::Result<()> {
+    out.write_all(format!("{line}\n").as_bytes()).await?;
+    out.flush().await
+}
+
+/// Prints the daemon's state lines forever; `{"daemon_running":false}` for every failed (re)connect, retrying
+/// every 2 s. Returns only when `out` can no longer be written.
+pub async fn watch_loop(path: &Path, out: &mut (impl AsyncWrite + Unpin)) -> io::Error {
+    loop {
+        if let Ok(stream) = UnixStream::connect(path).await {
+            let (r, mut w) = stream.into_split();
+            if w.write_all(b"{\"cmd\":\"watch\"}\n").await.is_ok() {
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Err(e) = emit(out, &line).await {
+                        return e;
+                    }
+                }
+            }
+        }
+        if let Err(e) = emit(out, r#"{"daemon_running":false}"#).await {
+            return e;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Without echo when stdin is a terminal.
+fn read_secret(prompt: &str) -> io::Result<String> {
+    eprint!("{prompt}");
+    // SAFETY: termios is plain data; tcgetattr fills it or fails (stdin not a tty)
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let tty = unsafe { libc::tcgetattr(0, &mut old) } == 0;
+    if tty {
+        let mut quiet = old;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: restoring/setting attributes of fd 0 with a termios read from it
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = io::stdin().lock().read_line(&mut line);
+    if tty {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
+        eprintln!();
+    }
+    read?;
+    Ok(line.trim().to_string())
+}
+
+async fn auth(region: &str, client_id: &str, grant_code: &str) -> anyhow::Result<()> {
+    let secret = read_secret("client secret: ")?;
+    let token =
+        zoho::exchange_grant(&Bases::for_region(region), client_id, &secret, grant_code).await?;
+    println!("refresh_token = {}", toml::Value::String(token));
+    Ok(())
+}
+
+async fn raw(what: RawWhat, date: Option<NaiveDate>, config: &Path) -> anyhow::Result<()> {
+    let cfg = Config::load(config)?;
+    let creds = Credentials::load(&cfg.credentials_file)?;
+    let ep = match what {
+        RawWhat::Me => Endpoint::Me,
+        RawWhat::Status => Endpoint::StatusCurrent,
+        RawWhat::Statuses => Endpoint::Statuses,
+        RawWhat::Attendance => Endpoint::Attendance,
+    };
+    if date.is_some() && ep != Endpoint::Attendance {
+        bail!("a date only goes with `attendance`");
+    }
+    // read calls only, and the write guard off regardless of the config
+    let mut client = ZohoClient::new(Bases::for_region(&cfg.region), creds, false);
+    let v = client.raw_get(ep, date).await?;
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+
+struct WorkBrowser(Config);
+
+impl BrowserOps for WorkBrowser {
+    fn running(&self) -> bool {
+        browser::running_pid(&self.0.profile_dir).is_some()
+    }
+    fn open(&self) -> BoxFut<'_> {
+        Box::pin(browser::open(&self.0))
+    }
+    fn focus(&self) -> BoxFut<'_> {
+        Box::pin(browser::focus())
+    }
+    fn close(&self) -> BoxFut<'_> {
+        Box::pin(browser::close(&self.0.profile_dir))
+    }
+}
+
+fn notify(n: Notice) {
+    // the D-Bus call blocks; keep it off the daemon loop
+    std::thread::spawn(move || {
+        if let Err(e) = notify_rust::Notification::new()
+            .appname("Work mode")
+            .summary(&n.title)
+            .body(&n.body)
+            .show()
+        {
+            eprintln!("notification: {e}");
+        }
+    });
+}
+
+/// Feeds `tick` every `secs`; the first one after a full period (startup syncs by itself).
+fn every(tx: &mpsc::Sender<Tick>, secs: u64, tick: Tick) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let period = Duration::from_secs(secs);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if tx.send(tick).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+async fn run_daemon(config: &Path) -> anyhow::Result<()> {
+    let cfg = Config::load(config)?;
+    let creds = Credentials::load(&cfg.credentials_file)?;
+    let zoho = ZohoClient::new(Bases::for_region(&cfg.region), creds, cfg.attendance_writes);
+    let (tx, ticks) = mpsc::channel(8);
+    every(&tx, cfg.poll_interval, Tick::Poll);
+    every(&tx, 60, Tick::Hours);
+    every(&tx, 900, Tick::Attendance);
+    let deps = Deps {
+        zoho,
+        notifier: Box::new(notify),
+        browser: Box::new(WorkBrowser(cfg.clone())),
+        ticks,
+        clock: Box::new(Local::now),
+    };
+    daemon::run(cfg, deps, ipc::socket_path()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Hours, Presence, State};
+    use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn watch_prints_daemon_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let r = tokio::time::timeout(
+            Duration::from_millis(100),
+            watch_loop(&dir.path().join("none.sock"), &mut out),
+        )
+        .await;
+        assert!(r.is_err(), "watch_loop returned");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"daemon_running\":false}\n"
+        );
+    }
+
+    #[test]
+    fn status_line_format() {
+        let since = Local
+            .with_ymd_and_hms(2026, 11, 30, 8, 12, 0)
+            .unwrap()
+            .timestamp();
+        let state = State {
+            daemon_running: true,
+            checked_in: true,
+            checkin_since: Some(since),
+            checkin_text: "Remote In".into(),
+            checkin_allowed: true,
+            attendance_writes: true,
+            last_checkout: None,
+            presence: Some(Presence {
+                code: "available".into(),
+                message: "Available".into(),
+            }),
+            hours: Hours {
+                today_secs: 20520,
+                week_secs: 83520,
+                daily_target_secs: 28800,
+                weekly_target_secs: 144000,
+                workday: true,
+            },
+            browser_running: true,
+            last_sync: Some(since),
+            rate_limited_until: None,
+            error: None,
+        };
+        let v = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            status_line(&v),
+            "Remote In since 08:12 · Available · today 5:42/8:00 · week 23:12/40:00"
+        );
+    }
+}
