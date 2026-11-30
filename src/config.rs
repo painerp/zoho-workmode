@@ -134,6 +134,23 @@ impl Credentials {
 }
 
 #[cfg(test)]
+pub(crate) fn test_config() -> Config {
+    use Weekday::*;
+    Config {
+        region: "eu".into(),
+        daily_hours: 8.0,
+        weekly_hours: 40.0,
+        workdays: vec![Mon, Tue, Wed, Thu, Fri],
+        start_pages: vec!["https://cliq.zoho.eu".into()],
+        poll_interval: 60,
+        profile_dir: PathBuf::from("/p"),
+        browser: "librewolf".into(),
+        credentials_file: PathBuf::from("/c"),
+        attendance_writes: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Weekday::*;

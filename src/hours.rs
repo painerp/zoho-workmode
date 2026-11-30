@@ -66,8 +66,8 @@ pub fn parse_hm(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Weekday::*};
-    use std::path::PathBuf;
+    use crate::config::test_config as cfg;
+    use chrono::TimeZone;
 
     fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -78,21 +78,6 @@ mod tests {
     fn ts(y: i32, m: u32, d: u32, h: u32, mi: u32) -> i64 {
         local(y, m, d, h, mi).timestamp()
     }
-    fn cfg() -> Config {
-        Config {
-            region: "eu".into(),
-            daily_hours: 8.0,
-            weekly_hours: 40.0,
-            workdays: vec![Mon, Tue, Wed, Thu, Fri],
-            start_pages: vec![],
-            poll_interval: 60,
-            profile_dir: PathBuf::from("/p"),
-            browser: "librewolf".into(),
-            credentials_file: PathBuf::from("/c"),
-            attendance_writes: false,
-        }
-    }
-
     #[test]
     fn week_starts_monday() {
         assert_eq!(week_start(ymd(2026, 12, 3)), ymd(2026, 11, 30));

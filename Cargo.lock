@@ -2341,6 +2341,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "libc",
  "notify-rust",
  "reqwest",
  "serde",
