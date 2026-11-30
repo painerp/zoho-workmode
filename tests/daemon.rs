@@ -445,3 +445,106 @@ async fn stale_socket_replaced() {
         0o600
     );
 }
+
+fn attendance_hits(reqs: &[wiremock::Request]) -> usize {
+    reqs.iter()
+        .filter(|r| r.url.path().ends_with("getAttendanceEntries"))
+        .count()
+}
+
+#[tokio::test]
+async fn refresh_does_not_hammer_a_failing_login() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/v2/token"))
+        .respond_with(body(r#"{"error":"Access Denied"}"#))
+        .mount(&s)
+        .await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    assert_eq!(h.hits("POST", "/oauth/v2/token").await, 1);
+    h.call(Request::Refresh).await;
+    h.call(Request::Refresh).await;
+    h.call(Request::Refresh).await;
+    // one refresh may end the auth pause; more within a minute may not
+    assert_eq!(h.hits("POST", "/oauth/v2/token").await, 2);
+}
+
+#[tokio::test]
+async fn attendance_error_clears_on_next_hours_tick() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    // one failing answer (not a scoped mock: wiremock deactivates the wrong mock when a scoped one has a priority)
+    Mock::given(method("GET"))
+        .and(path("/people/api/attendance/getAttendanceEntries"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    h.tick(Tick::Attendance).await;
+    assert_eq!(h.status().await["error"]["kind"], "api");
+    h.tick(Tick::Hours).await;
+    assert_eq!(h.status().await["error"], Value::Null);
+}
+
+#[tokio::test]
+async fn elsewhere_checkout_refetches_attendance() {
+    let s = zoho_server().await;
+    let me = mount_me(&s, ME_IN).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    let before = attendance_hits(&h.server.received_requests().await.unwrap());
+    drop(me);
+    let _me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    h.status().await;
+    assert_eq!(
+        attendance_hits(&h.server.received_requests().await.unwrap()),
+        before + 1
+    );
+}
+
+#[tokio::test]
+async fn own_checkin_refetches_attendance_on_next_poll() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_OUT).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    // the reply comes before the follow-up refresh; a status call waits for it
+    h.status().await;
+    let after_start = attendance_hits(&h.server.received_requests().await.unwrap());
+    h.tick(Tick::Poll).await;
+    h.status().await;
+    // Zoho People may take a moment to see the check-in
+    assert_eq!(
+        attendance_hits(&h.server.received_requests().await.unwrap()),
+        after_start + 1
+    );
+    h.tick(Tick::Poll).await;
+    h.status().await;
+    assert_eq!(
+        attendance_hits(&h.server.received_requests().await.unwrap()),
+        after_start + 1
+    );
+}
+
+#[tokio::test]
+async fn repeated_start_sends_one_checkin() {
+    let s = zoho_server().await;
+    // Zoho keeps saying "out", e.g. because /me lags behind the check-in
+    let _me = mount_me(&s, ME_OUT).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    let r = h.call(Request::Start).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("not confirmed"),
+        "{r}"
+    );
+    assert_eq!(h.hits("PUT", "/api/v2/me/checkin").await, 1);
+    assert_eq!(h.browser.opens.load(SeqCst), 2);
+    // after the guard window a new attempt is allowed
+    *h.clock.lock().unwrap() = monday(10, 11);
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    assert_eq!(h.hits("PUT", "/api/v2/me/checkin").await, 2);
+}

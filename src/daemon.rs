@@ -43,6 +43,10 @@ pub struct Deps {
 
 type Command = (Request, oneshot::Sender<String>);
 
+/// A second check-in (or check-out) that Zoho hasn't confirmed yet waits this long: it could add a time
+/// interval in Zoho People, and every changed interval emails the user's manager.
+const WRITE_GUARD_SECS: i64 = 600;
+
 const ENDPOINTS: [Endpoint; 7] = [
     Endpoint::Me,
     Endpoint::Checkin,
@@ -182,6 +186,11 @@ struct Daemon {
     today: Option<(NaiveDate, AttendanceDay)>,
     /// completed seconds of this week's earlier days, keyed by the date they were summed for
     past_week: Option<(NaiveDate, u64)>,
+    /// refetch attendance on the next poll (Zoho People may see our own check-in/out late)
+    attendance_due: bool,
+    /// direction and time of the last check-in/out that may have reached Zoho, until `me` confirms it
+    last_write: Option<(bool, i64)>,
+    last_auth_reset: Option<i64>,
 }
 
 impl Daemon {
@@ -224,6 +233,9 @@ impl Daemon {
             errors: vec![],
             today: None,
             past_week: None,
+            attendance_due: false,
+            last_write: None,
+            last_auth_reset: None,
         }
     }
 
@@ -265,6 +277,12 @@ impl Daemon {
         self.state.checkin_text = me.checkin_text;
         self.state.checkin_allowed = me.checkin_allowed;
         self.me_seen = true;
+        if self
+            .last_write
+            .is_some_and(|(checked_in, _)| checked_in == self.state.checked_in)
+        {
+            self.last_write = None;
+        }
     }
 
     async fn poll_me(&mut self) {
@@ -396,13 +414,23 @@ impl Daemon {
     async fn tick(&mut self, t: Tick) {
         match t {
             Tick::Poll => {
+                let was = self.me_seen.then_some(self.state.checked_in);
                 self.poll().await;
+                // a check-in/out (here or elsewhere) changes today's completed hours
+                if self.attendance_due || was.is_some_and(|w| w != self.state.checked_in) {
+                    self.attendance_due = false;
+                    self.attendance().await;
+                }
                 self.publish(false);
             }
             Tick::Hours => {
                 // covers midnight and waking from suspend, where the monotonic intervals don't advance
                 let date = (self.clock)().date_naive();
-                if self.today.as_ref().is_none_or(|(d, _)| *d != date) {
+                // and retries a failed attendance fetch within a minute instead of 15
+                if self.today.as_ref().is_none_or(|(d, _)| *d != date)
+                    || self.past_week.is_none_or(|(d, _)| d != date)
+                    || self.errors.iter().any(|(s, _)| *s == "attendance")
+                {
                     self.attendance().await;
                 }
                 self.publish(true);
@@ -441,7 +469,11 @@ impl Daemon {
             }
             Request::Refresh => {
                 if self.state.last_sync.is_none_or(|t| self.ts() - t >= 10) {
-                    self.zoho.reset_auth();
+                    // each reset may cost a token request, and Zoho limits those: one per minute
+                    if self.last_auth_reset.is_none_or(|t| self.ts() - t >= 60) {
+                        self.last_auth_reset = Some(self.ts());
+                        self.zoho.reset_auth();
+                    }
                     self.poll().await;
                     self.attendance().await;
                     self.publish(false);
@@ -476,11 +508,25 @@ impl Daemon {
         if !self.cfg.attendance_writes {
             return Err("attendance writes are disabled".into());
         }
+        if let Some((checked_in, at)) = self.last_write
+            && checked_in == start
+            && self.ts() - at < WRITE_GUARD_SECS
+        {
+            let what = if start { "check-in" } else { "check-out" };
+            return Err(format!(
+                "a {what} was sent at {} and Zoho has not confirmed it yet; not sending another",
+                hm(at)
+            ));
+        }
         let r = if start {
             self.zoho.checkin().await
         } else {
             self.zoho.checkout().await
         };
+        // a timed-out request may still have reached Zoho
+        if matches!(r, Ok(()) | Err(ZohoError::Network(_))) {
+            self.last_write = Some((start, self.ts()));
+        }
         r.map(|()| true).map_err(|e| self.command_error(&e))
     }
 
@@ -491,6 +537,7 @@ impl Daemon {
         if written == Ok(true) {
             // Cliq may switch the presence on check-in/out (user preference)
             self.expected.presence_quiet_until = now + self.window();
+            self.attendance_due = true;
         }
         let browser = if start {
             self.browser.open().await
