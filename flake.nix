@@ -44,6 +44,7 @@
             pkgs.pkg-config
           ];
           buildInputs = [ pkgs.aws-lc ];
+          nativeCheckInputs = [ pkgs.cacert ];
 
           meta = with pkgs.lib; {
             description = "Zoho Cliq check-in, presence and work hours daemon";
