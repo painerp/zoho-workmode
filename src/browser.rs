@@ -1,6 +1,7 @@
 use crate::config::Config;
 use anyhow::{Context, bail, ensure};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -26,14 +27,18 @@ user_pref("browser.sessionstore.privacy_level", 0);
 /// The profile lock appears only once the browser has started up.
 static LAUNCHED: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The pid in the profile's `lock` symlink (target like `127.0.0.1:+12345`), if that process is alive.
-/// The symlink outlives even a clean exit, so the `/proc` check is what decides.
-// shortcut: a reused pid after the browser died reads as running (open would only try to focus); check
-// /proc/<pid>/cmdline for the profile path if that ever happens
+/// The pid in the profile's `lock` symlink (target like `127.0.0.1:+12345`), if that process is alive and its
+/// command line names the profile. The symlink outlives even a clean exit, and the pid may since belong to
+/// another process, which `close` must never SIGTERM.
 pub fn running_pid(profile: &Path) -> Option<u32> {
     let target = std::fs::read_link(profile.join("lock")).ok()?;
     let pid: u32 = target.to_str()?.rsplit_once('+')?.1.parse().ok()?;
-    Path::new(&format!("/proc/{pid}")).exists().then_some(pid)
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let profile = profile.as_os_str().as_bytes();
+    cmdline
+        .split(|&b| b == 0)
+        .any(|arg| arg == profile)
+        .then_some(pid)
 }
 
 /// Creates the profile and (re)writes `user.js`; `true` when the browser never ran in it (no `prefs.js` yet).
@@ -228,9 +233,37 @@ mod tests {
     #[test]
     fn running_pid_live() {
         let d = tempfile::tempdir().unwrap();
-        let me = std::process::id();
-        symlink(format!("127.0.0.1:+{me}"), d.path().join("lock")).unwrap();
-        assert_eq!(running_pid(d.path()), Some(me));
+        // a live process whose command line names the profile, like the browser's `--profile <dir>`
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; true"])
+            .arg(d.path())
+            .spawn()
+            .unwrap();
+        symlink(format!("127.0.0.1:+{}", child.id()), d.path().join("lock")).unwrap();
+        // the child may not have exec'd `sh` yet; the real browser writes its lock long after its exec
+        let mut found = None;
+        for _ in 0..200 {
+            found = running_pid(d.path());
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, Some(child.id()));
+    }
+
+    #[test]
+    fn running_pid_ignores_reused_pid() {
+        // the lock outlives the browser; a live but unrelated process with that pid is not the browser
+        let d = tempfile::tempdir().unwrap();
+        symlink(
+            format!("127.0.0.1:+{}", std::process::id()),
+            d.path().join("lock"),
+        )
+        .unwrap();
+        assert_eq!(running_pid(d.path()), None);
     }
 
     #[test]
