@@ -97,6 +97,7 @@ pub struct ZohoClient {
     attendance_writes: bool,
     token: Option<(String, i64)>,
     auth_pause: Option<(i64, String)>,
+    last_forced_refresh: Option<i64>,
     locks: HashMap<Endpoint, i64>,
 }
 
@@ -286,6 +287,7 @@ impl ZohoClient {
             attendance_writes,
             token: None,
             auth_pause: None,
+            last_forced_refresh: None,
             locks: HashMap::new(),
         }
     }
@@ -361,8 +363,16 @@ impl ZohoClient {
             let resp = req.send().await.map_err(network)?;
             let status = resp.status();
             let text = resp.text().await.map_err(network)?;
-            if status == StatusCode::UNAUTHORIZED && !retried {
+            // a 401 that a fresh token doesn't cure is about that endpoint (e.g. a missing scope): don't spend
+            // another of Zoho's limited token refreshes on it for a while
+            if status == StatusCode::UNAUTHORIZED
+                && !retried
+                && self
+                    .last_forced_refresh
+                    .is_none_or(|t| unix_now() - t >= AUTH_PAUSE_SECS)
+            {
                 retried = true;
+                self.last_forced_refresh = Some(unix_now());
                 token = self.token(true).await?;
                 continue;
             }
@@ -395,7 +405,6 @@ impl ZohoClient {
             return Err(ZohoError::RateLimited { until });
         }
         if status == StatusCode::UNAUTHORIZED {
-            self.token = None;
             return Err(ZohoError::Auth(msg));
         }
         Err(ZohoError::Api(msg))
@@ -877,5 +886,29 @@ mod tests {
                 .unwrap(),
             "1000.refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn persistent_401_does_not_burn_refreshes() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/statuses/current"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(body(ME_IN))
+            .mount(&s)
+            .await;
+        let mut c = client(&s, true);
+        for _ in 0..3 {
+            assert!(matches!(c.presence().await, Err(ZohoError::Auth(_))));
+        }
+        // the first token plus one forced refresh, not one per call
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 2);
+        // a 401 on one endpoint does not take the others down
+        assert!(c.me().await.is_ok());
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 2);
     }
 }
