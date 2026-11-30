@@ -1,0 +1,526 @@
+use crate::config::Config;
+use crate::hours::{hours, week_start};
+use crate::ipc::Request;
+use crate::state::{
+    ErrorInfo, ErrorLatch, Expected, Notice, State, error_info, error_notice, notices,
+};
+use crate::zoho::{AttendanceDay, Endpoint, MeInfo, PRESENCE_CODES, ZohoClient, ZohoError};
+use anyhow::{Context, anyhow, bail};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use serde_json::json;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+pub enum Tick {
+    Poll,
+    Hours,
+    Attendance,
+}
+
+pub type BoxFut<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
+pub trait BrowserOps {
+    fn running(&self) -> bool;
+    fn open(&self) -> BoxFut<'_>;
+    fn focus(&self) -> BoxFut<'_>;
+    fn close(&self) -> BoxFut<'_>;
+}
+
+/// Everything the loop talks to, injectable so tests run without LibreWolf, D-Bus or real time.
+pub struct Deps {
+    pub zoho: ZohoClient,
+    pub notifier: Box<dyn Fn(Notice) + Send>,
+    pub browser: Box<dyn BrowserOps + Send>,
+    pub ticks: mpsc::Receiver<Tick>,
+    pub clock: Box<dyn Fn() -> DateTime<Local> + Send>,
+}
+
+type Command = (Request, oneshot::Sender<String>);
+
+const ENDPOINTS: [Endpoint; 7] = [
+    Endpoint::Me,
+    Endpoint::Checkin,
+    Endpoint::Checkout,
+    Endpoint::StatusCurrent,
+    Endpoint::Statuses,
+    Endpoint::StatusSet,
+    Endpoint::Attendance,
+];
+
+pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()> {
+    let listener = bind(&socket).await?;
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(16);
+    let (lines, _) = broadcast::channel::<String>(16);
+    tokio::spawn(accept(listener, cmd_tx, lines.clone()));
+    let Deps {
+        zoho,
+        notifier,
+        browser,
+        mut ticks,
+        clock,
+    } = deps;
+    let mut d = Daemon::new(cfg, zoho, notifier, browser, clock, lines);
+    d.poll().await;
+    d.attendance().await;
+    d.publish(true);
+    loop {
+        tokio::select! {
+            biased;
+            Some(t) = ticks.recv() => d.tick(t).await,
+            Some((req, reply)) = cmd_rx.recv() => d.command(req, reply).await,
+            else => bail!("daemon channels closed"),
+        }
+    }
+}
+
+async fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
+    // someone listening = a live daemon; never steal its socket
+    if UnixStream::connect(socket).await.is_ok() {
+        bail!("another workmode daemon is running ({})", socket.display());
+    }
+    match std::fs::remove_file(socket) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context(format!("removing stale {}", socket.display()));
+        }
+        _ => {}
+    }
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+async fn accept(
+    listener: UnixListener,
+    cmds: mpsc::Sender<Command>,
+    lines: broadcast::Sender<String>,
+) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let (cmds, lines) = (cmds.clone(), lines.clone());
+                // a client hanging up mid-reply is its own business
+                tokio::spawn(async move { _ = serve(stream, cmds, lines).await });
+            }
+            Err(e) => {
+                eprintln!("accept: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn serve(
+    stream: UnixStream,
+    cmds: mpsc::Sender<Command>,
+    lines: broadcast::Sender<String>,
+) -> anyhow::Result<()> {
+    let (r, mut w) = stream.into_split();
+    let mut input = BufReader::new(r).lines();
+    while let Some(line) = input.next_line().await? {
+        let req = match serde_json::from_str::<Request>(&line) {
+            Ok(req) => req,
+            Err(e) => {
+                w.write_all(
+                    format!(
+                        "{}\n",
+                        json!({"ok": false, "error": format!("bad request: {e}")})
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+                continue;
+            }
+        };
+        // subscribe before asking for the current state, so no change falls between the two
+        let watch = matches!(req, Request::Watch).then(|| lines.subscribe());
+        let (tx, rx) = oneshot::channel();
+        cmds.send((req, tx)).await?;
+        w.write_all(format!("{}\n", rx.await?).as_bytes()).await?;
+        if let Some(mut sub) = watch {
+            loop {
+                match sub.recv().await {
+                    Ok(line) => w.write_all(format!("{line}\n").as_bytes()).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hm(t: i64) -> String {
+    Local
+        .timestamp_opt(t, 0)
+        .single()
+        .map_or_else(String::new, |t| t.format("%H:%M").to_string())
+}
+
+struct Daemon {
+    cfg: Config,
+    zoho: ZohoClient,
+    notifier: Box<dyn Fn(Notice) + Send>,
+    browser: Box<dyn BrowserOps + Send>,
+    clock: Box<dyn Fn() -> DateTime<Local> + Send>,
+    lines: broadcast::Sender<String>,
+    state: State,
+    published: Option<String>,
+    /// last published state, once `me` has succeeded: what "changed elsewhere" compares against
+    baseline: Option<State>,
+    me_seen: bool,
+    expected: Expected,
+    latch: ErrorLatch,
+    /// unresolved poll errors by source, latest last
+    errors: Vec<(&'static str, ErrorInfo)>,
+    today: Option<(NaiveDate, AttendanceDay)>,
+    /// completed seconds of this week's earlier days, keyed by the date they were summed for
+    past_week: Option<(NaiveDate, u64)>,
+}
+
+impl Daemon {
+    fn new(
+        cfg: Config,
+        zoho: ZohoClient,
+        notifier: Box<dyn Fn(Notice) + Send>,
+        browser: Box<dyn BrowserOps + Send>,
+        clock: Box<dyn Fn() -> DateTime<Local> + Send>,
+        lines: broadcast::Sender<String>,
+    ) -> Daemon {
+        let state = State {
+            daemon_running: true,
+            checked_in: false,
+            checkin_since: None,
+            checkin_text: String::new(),
+            checkin_allowed: true,
+            attendance_writes: cfg.attendance_writes,
+            last_checkout: None,
+            presence: None,
+            hours: hours(0, 0, None, clock(), &cfg),
+            browser_running: browser.running(),
+            last_sync: None,
+            rate_limited_until: None,
+            error: None,
+        };
+        Daemon {
+            cfg,
+            zoho,
+            notifier,
+            browser,
+            clock,
+            lines,
+            state,
+            published: None,
+            baseline: None,
+            me_seen: false,
+            expected: Expected::default(),
+            latch: ErrorLatch::default(),
+            errors: vec![],
+            today: None,
+            past_week: None,
+        }
+    }
+
+    fn ts(&self) -> i64 {
+        (self.clock)().timestamp()
+    }
+
+    fn window(&self) -> i64 {
+        2 * self.cfg.poll_interval as i64
+    }
+
+    fn ok(&mut self, source: &'static str) {
+        self.errors.retain(|(s, _)| *s != source);
+        self.latch.on_success(source);
+        self.state.last_sync = Some(self.ts());
+    }
+
+    fn fail(&mut self, source: &'static str, e: &ZohoError) {
+        let info = error_info(e);
+        eprintln!("{source}: {}: {}", info.kind, info.message);
+        if let Some(n) = self.latch.on_error(source, &info) {
+            (self.notifier)(n);
+        }
+        self.errors.retain(|(s, _)| *s != source);
+        self.errors.push((source, info));
+    }
+
+    /// Errors of the user's own commands notify every time; the reply carries the message too.
+    fn command_error(&mut self, e: &ZohoError) -> String {
+        let info = error_info(e);
+        eprintln!("command: {}: {}", info.kind, info.message);
+        (self.notifier)(error_notice(&info));
+        info.message
+    }
+
+    fn apply_me(&mut self, me: MeInfo) {
+        self.state.checked_in = me.checked_in;
+        self.state.checkin_since = me.checkin_since;
+        self.state.checkin_text = me.checkin_text;
+        self.state.checkin_allowed = me.checkin_allowed;
+        self.me_seen = true;
+    }
+
+    async fn poll_me(&mut self) {
+        if self.zoho.locked_until(Endpoint::Me, self.ts()).is_some() {
+            return;
+        }
+        match self.zoho.me().await {
+            Ok(me) => {
+                self.apply_me(me);
+                self.ok("me");
+            }
+            Err(e) => self.fail("me", &e),
+        }
+    }
+
+    async fn poll_presence(&mut self) {
+        if self
+            .zoho
+            .locked_until(Endpoint::StatusCurrent, self.ts())
+            .is_some()
+        {
+            return;
+        }
+        match self.zoho.presence().await {
+            Ok(p) => {
+                self.state.presence = Some(p);
+                self.ok("presence");
+            }
+            Err(e) => self.fail("presence", &e),
+        }
+    }
+
+    async fn poll(&mut self) {
+        self.poll_me().await;
+        self.poll_presence().await;
+    }
+
+    /// Today, plus this week's earlier days once per day.
+    async fn attendance(&mut self) {
+        if self
+            .zoho
+            .locked_until(Endpoint::Attendance, self.ts())
+            .is_some()
+        {
+            return;
+        }
+        let today = (self.clock)().date_naive();
+        match self.zoho.attendance_day(today).await {
+            Ok(day) => {
+                self.today = Some((today, day));
+                self.ok("attendance");
+            }
+            Err(e) => return self.fail("attendance", &e),
+        }
+        if self.past_week.is_some_and(|(d, _)| d == today) {
+            return;
+        }
+        let mut sum = 0;
+        let mut day = week_start(today);
+        while day < today {
+            match self.zoho.attendance_day(day).await {
+                Ok(a) => sum += a.completed_secs,
+                Err(e) => return self.fail("attendance", &e),
+            }
+            day = day.succ_opt().expect("a date before today has a successor");
+        }
+        self.past_week = Some((today, sum));
+    }
+
+    fn recompute(&mut self) {
+        let now = (self.clock)();
+        let date = now.date_naive();
+        let today = self
+            .today
+            .as_ref()
+            .filter(|(d, _)| *d == date)
+            .map(|(_, a)| a);
+        let past = self
+            .past_week
+            .filter(|(d, _)| *d == date)
+            .map_or(0, |(_, s)| s);
+        let since = self.state.checkin_since.filter(|_| self.state.checked_in);
+        self.state.hours = hours(
+            today.map_or(0, |a| a.completed_secs),
+            past,
+            since,
+            now,
+            &self.cfg,
+        );
+        self.state.last_checkout = today.and_then(|a| a.last_checkout);
+        self.state.browser_running = self.browser.running();
+        self.state.rate_limited_until = ENDPOINTS
+            .iter()
+            .filter_map(|&ep| self.zoho.locked_until(ep, now.timestamp()))
+            .max();
+        self.state.error = self.errors.last().map(|(_, e)| e.clone());
+    }
+
+    /// Recompute, notify changes made elsewhere, broadcast to watchers on change (or always).
+    fn publish(&mut self, always: bool) {
+        self.recompute();
+        for n in notices(
+            self.baseline.as_ref(),
+            &self.state,
+            &self.expected,
+            self.ts(),
+            hm,
+        ) {
+            (self.notifier)(n);
+        }
+        if self.me_seen {
+            self.baseline = Some(self.state.clone());
+        }
+        let line = serde_json::to_string(&self.state).expect("state serializes");
+        if always || self.published.as_ref() != Some(&line) {
+            // Err only means nobody is watching
+            _ = self.lines.send(line.clone());
+            self.published = Some(line);
+        }
+    }
+
+    fn reply(&self, r: Result<(), String>) -> String {
+        match r {
+            Ok(()) => json!({"ok": true, "state": self.state}).to_string(),
+            Err(e) => json!({"ok": false, "error": e}).to_string(),
+        }
+    }
+
+    async fn tick(&mut self, t: Tick) {
+        match t {
+            Tick::Poll => {
+                self.poll().await;
+                self.publish(false);
+            }
+            Tick::Hours => {
+                // covers midnight and waking from suspend, where the monotonic intervals don't advance
+                let date = (self.clock)().date_naive();
+                if self.today.as_ref().is_none_or(|(d, _)| *d != date) {
+                    self.attendance().await;
+                }
+                self.publish(true);
+            }
+            Tick::Attendance => {
+                self.attendance().await;
+                self.publish(false);
+            }
+        }
+    }
+
+    async fn command(&mut self, req: Request, reply: oneshot::Sender<String>) {
+        match req {
+            Request::Status => {
+                self.recompute();
+                _ = reply.send(self.reply(Ok(())));
+            }
+            Request::Watch => {
+                self.recompute();
+                _ = reply.send(serde_json::to_string(&self.state).expect("state serializes"));
+            }
+            Request::Start => self.start_stop(true, reply).await,
+            Request::Stop => self.start_stop(false, reply).await,
+            Request::Presence { code } => self.set_presence(code, reply).await,
+            Request::Browser { action } => {
+                let r = match action.as_str() {
+                    "open" => self.browser.open().await,
+                    "focus" => self.browser.focus().await,
+                    "close" => self.browser.close().await,
+                    _ => Err(anyhow!(
+                        "unknown browser action {action:?} (use open, focus, close)"
+                    )),
+                };
+                self.publish(false);
+                _ = reply.send(self.reply(r.map_err(|e| format!("{e:#}"))));
+            }
+            Request::Refresh => {
+                if self.state.last_sync.is_none_or(|t| self.ts() - t >= 10) {
+                    self.zoho.reset_auth();
+                    self.poll().await;
+                    self.attendance().await;
+                    self.publish(false);
+                }
+                _ = reply.send(self.reply(Ok(())));
+            }
+        }
+    }
+
+    /// Ok(true) when a check-in/out was sent. Never writes on a stale or unknown state: a blind write could
+    /// create a duplicate time interval in Zoho People.
+    async fn attendance_change(&mut self, start: bool) -> Result<bool, String> {
+        let me = match self.zoho.me().await {
+            Ok(me) => {
+                self.apply_me(me.clone());
+                self.ok("me");
+                me
+            }
+            Err(e) => return Err(self.command_error(&e)),
+        };
+        if me.checked_in == start {
+            return Ok(false);
+        }
+        if start && !me.checkin_allowed {
+            let info = ErrorInfo {
+                kind: "checkin_not_allowed".into(),
+                message: "Zoho does not allow a check-in right now".into(),
+            };
+            (self.notifier)(error_notice(&info));
+            return Err(info.message);
+        }
+        if !self.cfg.attendance_writes {
+            return Err("attendance writes are disabled".into());
+        }
+        let r = if start {
+            self.zoho.checkin().await
+        } else {
+            self.zoho.checkout().await
+        };
+        r.map(|()| true).map_err(|e| self.command_error(&e))
+    }
+
+    async fn start_stop(&mut self, start: bool, reply: oneshot::Sender<String>) {
+        let written = self.attendance_change(start).await;
+        let now = self.ts();
+        self.expected.checked_in = Some((start, now + self.window()));
+        if written == Ok(true) {
+            // Cliq may switch the presence on check-in/out (user preference)
+            self.expected.presence_quiet_until = now + self.window();
+        }
+        let browser = if start {
+            self.browser.open().await
+        } else {
+            self.browser.close().await
+        };
+        self.state.browser_running = self.browser.running();
+        let result = written
+            .map(drop)
+            .and(browser.map_err(|e| format!("work browser: {e:#}")));
+        _ = reply.send(self.reply(result));
+        self.poll_me().await;
+        self.attendance().await;
+        self.publish(false);
+    }
+
+    async fn set_presence(&mut self, code: String, reply: oneshot::Sender<String>) {
+        if !PRESENCE_CODES.contains(&code.as_str()) {
+            _ = reply.send(self.reply(Err(format!(
+                "unknown presence code {code:?} (use {})",
+                PRESENCE_CODES.join(", ")
+            ))));
+            return;
+        }
+        let r = self.zoho.set_presence(&code).await;
+        let r = r.map_err(|e| self.command_error(&e));
+        if r.is_ok() {
+            self.expected.presence = Some((code, self.ts() + self.window()));
+        }
+        _ = reply.send(self.reply(r));
+        self.poll_presence().await;
+        self.publish(false);
+    }
+}
