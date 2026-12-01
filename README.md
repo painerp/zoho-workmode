@@ -95,7 +95,8 @@ unconfigured text keeps Zoho's code. `presence.message` is Zoho's text as sent.
 
 The daemon polls check-in state and presence every `poll_interval`, attendance every 15 minutes, after every
 check-in/out and on startup, and once right after every command. Today's hours come from People's attendance
-entries (no date, your own data), the week's earlier days from one attendance report per day. After an HTTP 429
+entries (no date, your own data), the week's earlier days and the last check-out before today from one attendance report of the last 14 days,
+fetched once per day. After an HTTP 429
 or People's "threshold limit exceeded" (code 7209) the endpoint is not called again until its lock ends (5 min;
 10 min for check-in/out and today's entries).
 
@@ -134,7 +135,7 @@ State:
 ```
 
 `presence` and `last_sync` may be `null` before the first successful poll. Times are epoch seconds;
-`last_checkout` is today's last check-out. `daily_target_secs` is `0` on non-workdays. While checked in,
+`last_checkout` is the latest check-out of today and the last 14 days (`null` if none). `daily_target_secs` is `0` on non-workdays. While checked in,
 `today_secs` and `week_secs` include the running session (counted from local midnight at most). `error` is
 `{"kind":K,"message":M}` with K one of `auth`, `rate_limited`, `checkin_not_allowed`, `network`, `api`.
 `mail` is `null` without a `[mail]` table; `enabled` = `count || notify`; `unread` and `last_check` are `null`

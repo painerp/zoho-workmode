@@ -8,7 +8,7 @@ use crate::state::{
 };
 use crate::zoho::{AttendanceDay, Endpoint, MeInfo, PRESENCE_CODES, ZohoClient, ZohoError};
 use anyhow::{Context, anyhow, bail};
-use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Days, Local, NaiveDate, TimeZone};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -199,8 +199,9 @@ struct Daemon {
     /// unresolved poll errors by source, latest last
     errors: Vec<(&'static str, ErrorInfo)>,
     today: Option<(NaiveDate, AttendanceDay)>,
-    /// completed seconds of this week's earlier days, keyed by the date they were summed for
-    past_week: Option<(NaiveDate, u64)>,
+    /// from the report of the last 14 days, fetched once per date: (date, completed seconds of this week's earlier
+    /// days, latest check-out before today)
+    report: Option<(NaiveDate, u64, Option<i64>)>,
     /// refetch attendance on the next poll (Zoho People may see our own check-in/out late)
     attendance_due: bool,
     /// direction and time of the last check-in/out that may have reached Zoho, until `me` confirms it
@@ -266,7 +267,7 @@ impl Daemon {
             latch: ErrorLatch::default(),
             errors: vec![],
             today: None,
-            past_week: None,
+            report: None,
             attendance_due: false,
             last_write: None,
             last_auth_reset: None,
@@ -447,12 +448,7 @@ impl Daemon {
             }
             Err(e) => return self.fail("attendance", &e),
         }
-        let monday = week_start(today);
-        if self.past_week.is_some_and(|(d, _)| d == today) {
-            return;
-        }
-        if monday == today {
-            self.past_week = Some((today, 0));
+        if self.report.is_some_and(|(d, ..)| d == today) {
             return;
         }
         // the report needs your email, known once `me` has answered; the Hours tick retries until then
@@ -466,10 +462,18 @@ impl Daemon {
         {
             return;
         }
-        let yesterday = today.pred_opt().expect("today is after Monday");
-        match self.zoho.report_secs(monday, yesterday, &email).await {
-            Ok(secs) => {
-                self.past_week = Some((today, secs));
+        // one call for both: the week's earlier days and the last check-out of the last 14 days
+        let (from, yesterday) = (today - Days::new(14), today - Days::new(1));
+        match self.zoho.report(from, yesterday, &email).await {
+            Ok(days) => {
+                let monday = week_start(today);
+                let week = days
+                    .iter()
+                    .filter(|r| r.date >= monday && r.date < today)
+                    .map(|r| r.total_secs)
+                    .sum();
+                let last_out = days.iter().filter_map(|r| r.last_out).max();
+                self.report = Some((today, week, last_out));
                 self.ok("report");
             }
             Err(e) => self.fail("report", &e),
@@ -484,10 +488,10 @@ impl Daemon {
             .as_ref()
             .filter(|(d, _)| *d == date)
             .map(|(_, a)| a);
-        let past = self
-            .past_week
-            .filter(|(d, _)| *d == date)
-            .map_or(0, |(_, s)| s);
+        let (past, earlier_checkout) = self
+            .report
+            .filter(|(d, ..)| *d == date)
+            .map_or((0, None), |(_, week, last)| (week, last));
         // the running session: People's open entry, else Cliq's check-in
         let since = today
             .and_then(|a| a.open_since)
@@ -499,7 +503,7 @@ impl Daemon {
             now,
             &self.cfg,
         );
-        self.state.last_checkout = today.and_then(|a| a.last_checkout);
+        self.state.last_checkout = today.and_then(|a| a.last_checkout).max(earlier_checkout);
         self.state.browser_running = self.browser.running();
         self.state.rate_limited_until = ENDPOINTS
             .iter()
@@ -555,7 +559,7 @@ impl Daemon {
                 let date = (self.clock)().date_naive();
                 // and retries a failed attendance fetch within a minute instead of 15
                 if self.today.as_ref().is_none_or(|(d, _)| *d != date)
-                    || self.past_week.is_none_or(|(d, _)| d != date)
+                    || self.report.is_none_or(|(d, ..)| d != date)
                     || self.errors.iter().any(|(s, _)| *s == "attendance")
                 {
                     self.attendance().await;

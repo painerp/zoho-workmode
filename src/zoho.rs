@@ -86,6 +86,13 @@ pub struct Presence {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ReportDay {
+    pub date: NaiveDate,
+    pub total_secs: u64,
+    pub last_out: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AttendanceDay {
     /// sum of today's closed check-in/check-out pairs
     pub closed_secs: u64,
@@ -265,15 +272,15 @@ fn parse_local(s: &str) -> Option<i64> {
     Some(dt.and_local_timezone(Local).earliest()?.timestamp())
 }
 
-/// An entry's time; `None` for "-", "" or a missing field (an open entry has no check-out yet).
-fn entry_time(entry: &Value, key: &str) -> Result<Option<i64>, ZohoError> {
+/// A People time field; `None` for "-", "" or a missing field (an open entry has no check-out yet).
+fn time_field(entry: &Value, key: &str) -> Result<Option<i64>, ZohoError> {
     let s = entry.get(key).and_then(Value::as_str).unwrap_or("").trim();
     if s.is_empty() || s == "-" {
         return Ok(None);
     }
     parse_local(s)
         .map(Some)
-        .ok_or_else(|| ZohoError::Api(format!("getAttendanceEntries: unexpected {key} {s:?}")))
+        .ok_or_else(|| ZohoError::Api(format!("People: unexpected {key} {s:?}")))
 }
 
 async fn token_request(
@@ -588,24 +595,37 @@ impl ZohoClient {
             .await
     }
 
-    /// Completed seconds over `from..=to`; days without punches ("00:00" or "-") count as nothing.
-    pub async fn report_secs(
+    /// The days of `from..=to`, sorted: completed seconds ("00:00" and "-" count as nothing) and the last check-out.
+    pub async fn report(
         &mut self,
         from: NaiveDate,
         to: NaiveDate,
         email: &str,
-    ) -> Result<u64, ZohoError> {
+    ) -> Result<Vec<ReportDay>, ZohoError> {
         let v = self.raw_report(from, to, email).await?;
         let Some(days) = data(&v).as_object() else {
             return Err(ZohoError::Api(
                 "getUserReport: expected an object keyed by date".into(),
             ));
         };
-        Ok(days
-            .iter()
-            .filter(|(day, _)| NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
-            .filter_map(|(_, d)| d.get("TotalHours")?.as_str().and_then(parse_hm))
-            .sum())
+        let mut out = vec![];
+        for (day, d) in days {
+            let Ok(date) = NaiveDate::parse_from_str(day, "%Y-%m-%d") else {
+                continue;
+            };
+            let total_secs = d
+                .get("TotalHours")
+                .and_then(Value::as_str)
+                .and_then(parse_hm)
+                .unwrap_or(0);
+            out.push(ReportDay {
+                date,
+                total_secs,
+                last_out: time_field(d, "LastOut")?,
+            });
+        }
+        out.sort_by_key(|r| r.date);
+        Ok(out)
     }
 
     pub async fn me(&mut self) -> Result<MeInfo, ZohoError> {
@@ -697,7 +717,7 @@ impl ZohoClient {
         };
         let (mut closed_secs, mut open_since) = (0, None);
         for e in entries {
-            match (entry_time(e, "checkIn")?, entry_time(e, "checkOut")?) {
+            match (time_field(e, "checkIn")?, time_field(e, "checkOut")?) {
                 (Some(start), Some(end)) => closed_secs += (end - start).max(0) as u64,
                 (Some(start), None) => open_since = open_since.max(Some(start)),
                 (None, _) => {}
@@ -1096,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_sums_total_hours() {
+    async fn report_days_have_totals_and_last_out() {
         let s = server_with_token().await;
         Mock::given(method("GET"))
             .and(path("/people/api/attendance/getUserReport"))
@@ -1108,12 +1128,41 @@ mod tests {
             .mount(&s)
             .await;
         let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
-        let secs = client(&s, true)
-            .report_secs(d(23), d(28), "jane.doe@example.com")
+        let days = client(&s, true)
+            .report(d(23), d(28), "jane.doe@example.com")
             .await
             .unwrap();
-        // 07:30 + 01:21 + 06:09; "00:00" and "-" count as nothing
-        assert_eq!(secs, 15 * 3600);
+        // sorted by date; 07:30 + 01:21 + 06:09, "00:00" and "-" count as nothing
+        assert_eq!(
+            days.iter().map(|r| r.date).collect::<Vec<_>>(),
+            (23..=28).map(d).collect::<Vec<_>>()
+        );
+        assert_eq!(days.iter().map(|r| r.total_secs).sum::<u64>(), 15 * 3600);
+        let at = |day, h, m| {
+            Local
+                .with_ymd_and_hms(2026, 11, day, h, m, 0)
+                .unwrap()
+                .timestamp()
+        };
+        assert_eq!(days[0].last_out, None);
+        assert_eq!(days[1].last_out, Some(at(24, 14, 58)));
+        assert_eq!(days[3].last_out, Some(at(26, 15, 9)));
+    }
+
+    #[tokio::test]
+    async fn report_with_bad_last_out_is_an_error() {
+        let s = server_with_token().await;
+        let bad = r#"{"2026-11-24":{"TotalHours":"01:21","LastOut":"yesterday-ish"}}"#;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getUserReport"))
+            .respond_with(body(bad))
+            .mount(&s)
+            .await;
+        let d = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        assert!(matches!(
+            client(&s, true).report(d, d, "jane.doe@example.com").await,
+            Err(ZohoError::Api(_))
+        ));
     }
 
     #[tokio::test]
@@ -1126,9 +1175,8 @@ mod tests {
             .await;
         let d = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         let before = unix_now();
-        let Err(ZohoError::RateLimited { until }) = client(&s, true)
-            .report_secs(d, d, "jane.doe@example.com")
-            .await
+        let Err(ZohoError::RateLimited { until }) =
+            client(&s, true).report(d, d, "jane.doe@example.com").await
         else {
             panic!("expected RateLimited")
         };

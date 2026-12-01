@@ -327,52 +327,48 @@ async fn new_day_refetches_attendance() {
     let s = zoho_server().await;
     let _me = mount_me(&s, ME_IN).await;
     let h = start(s, config(true), monday(23, 59)).await;
+    let reports = |reqs: &[wiremock::Request]| -> Vec<(String, String)> {
+        reqs.iter()
+            .filter(|r| r.url.path().ends_with("getUserReport"))
+            .map(|r| {
+                let q: std::collections::HashMap<_, _> = r.url.query_pairs().into_owned().collect();
+                assert_eq!(q["emailId"], "jane.doe@example.com");
+                (q["sdate"].clone(), q["edate"].clone())
+            })
+            .collect()
+    };
     let count = |reqs: &[wiremock::Request], p: &str| {
         reqs.iter().filter(|r| r.url.path().ends_with(p)).count()
     };
     let reqs = h.server.received_requests().await.unwrap();
     assert_eq!(count(&reqs, "getAttendanceEntries"), 1);
-    // Monday has no earlier days this week
-    assert_eq!(count(&reqs, "getUserReport"), 0);
+    // also on Monday: the last 14 days give the last check-out
+    assert_eq!(
+        reports(&reqs),
+        vec![("2026-11-16".into(), "2026-11-29".into())]
+    );
     *h.clock.lock().unwrap() = Local.with_ymd_and_hms(2026, 12, 1, 0, 1, 0).unwrap();
     h.tick(Tick::Hours).await;
     h.status().await;
     let reqs = h.server.received_requests().await.unwrap();
     assert_eq!(count(&reqs, "getAttendanceEntries"), 2);
-    let report: Vec<_> = reqs
-        .iter()
-        .filter(|r| r.url.path().ends_with("getUserReport"))
-        .collect();
-    assert_eq!(report.len(), 1);
-    let q: std::collections::HashMap<_, _> = report[0].url.query_pairs().into_owned().collect();
     assert_eq!(
-        (q["sdate"].as_str(), q["edate"].as_str()),
-        ("2026-11-30", "2026-11-30")
+        reports(&reqs)[1],
+        ("2026-11-17".into(), "2026-11-30".into())
     );
-    assert_eq!(q["emailId"], "jane.doe@example.com");
 }
 
 #[tokio::test]
 async fn week_total_adds_the_report() {
     let s = zoho_server().await;
     let _me = mount_me(&s, ME_OUT).await;
-    let wednesday = Local.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    // Wednesday 25 Nov: of the report (23–28 Nov) only Monday and Tuesday are this week and before today
+    let wednesday = Local.with_ymd_and_hms(2026, 11, 25, 10, 0, 0).unwrap();
     let h = start(s, config(true), wednesday).await;
     let st = h.status().await;
-    // today 03:30 from the entries, earlier days 15:00 from the report
     assert_eq!(st["hours"]["today_secs"], 12600);
-    assert_eq!(st["hours"]["week_secs"], 12600 + 15 * 3600);
-    let reqs = h.server.received_requests().await.unwrap();
-    let report = reqs
-        .iter()
-        .find(|r| r.url.path().ends_with("getUserReport"))
-        .unwrap();
-    let q: std::collections::HashMap<_, _> = report.url.query_pairs().into_owned().collect();
-    assert_eq!(
-        (q["sdate"].as_str(), q["edate"].as_str()),
-        ("2026-11-30", "2026-12-01")
-    );
-    // the same day's Hours tick reuses it
+    assert_eq!(st["hours"]["week_secs"], 12600 + 3600 + 21 * 60);
+    // the same day's Hours tick reuses the report
     h.tick(Tick::Hours).await;
     h.status().await;
     let reqs = h.server.received_requests().await.unwrap();
@@ -1051,5 +1047,123 @@ async fn mail_absent_config_means_null_state() {
         })
         .await["ok"],
         true
+    );
+}
+
+// --- last check-out across days ---
+
+async fn mount_today(s: &MockServer, last_out: &str) {
+    let v = serde_json::json!({"entries": [], "firstIn": "-", "lastOut": last_out, "totalHrs": "00:00", "status": ""});
+    Mock::given(method("GET"))
+        .and(path("/people/api/attendance/getAttendanceEntries"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(v))
+        .with_priority(1)
+        .mount(s)
+        .await;
+}
+
+async fn mount_report(s: &MockServer, last_outs: &[(&str, &str)]) {
+    let days: serde_json::Map<String, Value> = last_outs
+        .iter()
+        .map(|(day, out)| (day.to_string(), serde_json::json!({"TotalHours": "00:00", "FirstIn": "-", "LastOut": out, "Status": ""})))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/people/api/attendance/getUserReport"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Value::Object(days)))
+        .with_priority(1)
+        .mount(s)
+        .await;
+}
+
+/// Thursday 3 Dec 2026, 10:00
+async fn start_thursday(today_last_out: &str, report: &[(&str, &str)]) -> Harness {
+    let s = zoho_server().await;
+    let me = mount_me(&s, ME_OUT).await;
+    std::mem::forget(me);
+    mount_today(&s, today_last_out).await;
+    mount_report(&s, report).await;
+    start(
+        s,
+        config(true),
+        Local.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap(),
+    )
+    .await
+}
+
+fn local_ts(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+    Local
+        .with_ymd_and_hms(y, mo, d, h, mi, 0)
+        .unwrap()
+        .timestamp()
+}
+
+#[tokio::test]
+async fn last_checkout_from_an_earlier_day() {
+    let h = start_thursday(
+        "-",
+        &[
+            ("2026-11-27", "27-11-2026 16:00"),
+            ("2026-11-30", "30-11-2026 17:30"),
+            ("2026-12-01", "-"),
+            ("2026-12-02", "-"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        h.status().await["last_checkout"],
+        local_ts(2026, 11, 30, 17, 30)
+    );
+}
+
+#[tokio::test]
+async fn last_checkout_today_wins_over_the_report() {
+    let h = start_thursday("2026-12-03 08:30:00", &[("2026-11-30", "30-11-2026 17:30")]).await;
+    assert_eq!(
+        h.status().await["last_checkout"],
+        local_ts(2026, 12, 3, 8, 30)
+    );
+}
+
+#[tokio::test]
+async fn no_known_checkout_is_null() {
+    let h = start_thursday(
+        "-",
+        &[
+            ("2026-11-30", "-"),
+            ("2026-12-01", "-"),
+            ("2026-12-02", "-"),
+        ],
+    )
+    .await;
+    assert_eq!(h.status().await["last_checkout"], Value::Null);
+}
+
+#[tokio::test]
+async fn last_checkout_report_once_per_day() {
+    let h = start_thursday("-", &[("2026-11-30", "30-11-2026 17:30")]).await;
+    let reports = || async {
+        h.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("getUserReport"))
+            .count()
+    };
+    assert_eq!(reports().await, 1);
+    h.tick(Tick::Hours).await;
+    h.tick(Tick::Hours).await;
+    h.tick(Tick::Attendance).await;
+    h.status().await;
+    assert_eq!(reports().await, 1);
+    let r = &h.server.received_requests().await.unwrap();
+    let report = r
+        .iter()
+        .find(|r| r.url.path().ends_with("getUserReport"))
+        .unwrap();
+    let q: std::collections::HashMap<_, _> = report.url.query_pairs().into_owned().collect();
+    assert_eq!(
+        (q["sdate"].as_str(), q["edate"].as_str()),
+        ("2026-11-19", "2026-12-02")
     );
 }
