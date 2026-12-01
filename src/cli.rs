@@ -3,6 +3,7 @@ use crate::config::{Config, Credentials};
 use crate::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
 use crate::ipc::{self, Request};
 use crate::mail::MailClient;
+use crate::notify;
 use crate::state::{self, Notice, error_info};
 use crate::zoho::{self, Bases, Endpoint, PRESENCE_CODES, ZohoClient};
 use anyhow::{Context, bail};
@@ -149,11 +150,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 body: "Notifications work".into(),
                 open_url: url,
             };
-            let (id, click) = tokio::task::spawn_blocking(move || send_notice(&n)).await??;
-            println!("sent, notification id {id}");
-            if let Some(click) = click {
+            let shown = notify::show(zbus::Connection::session().await?, &n).await?;
+            println!("sent, notification id {}", shown.id);
+            if let Some(url) = &n.open_url {
                 println!("waiting for a click or for the notification to close");
-                _ = tokio::task::spawn_blocking(move || click.join()).await;
+                if shown.clicked().await {
+                    println!("clicked");
+                    open_from_click(url).await;
+                } else {
+                    println!("closed");
+                }
             }
             return Ok(());
         }
@@ -404,55 +410,34 @@ impl BrowserOps for WorkBrowser {
     }
 }
 
-/// Blocks on the D-Bus call; returns the server's notification id. A notice with a URL gets a default action, and a
-/// thread waits for the click to ask the daemon to open the URL.
-// shortcut: that thread lives until the notification is clicked or closed, one per such notification; fine for a
-// few mails a day, use one shared signal listener if notifications with URLs ever pile up
-fn send_notice(
-    n: &Notice,
-) -> Result<(u32, Option<std::thread::JoinHandle<()>>), notify_rust::error::Error> {
-    let mut note = notify_rust::Notification::new();
-    note.appname("Work mode").summary(&n.title).body(&n.body);
-    if n.open_url.is_some() {
-        note.action("default", "Open");
-    }
-    let handle = note.show()?;
-    let id = handle.id();
-    let click = n.open_url.clone().map(|url| {
-        std::thread::spawn(move || {
-            handle.wait_for_action(|action| {
-                if action == "default" {
-                    open_from_click(&url);
-                }
-            })
-        })
-    });
-    Ok((id, click))
-}
-
 /// The daemon owns the work browser, so a click goes through its socket.
-fn open_from_click(url: &str) {
+async fn open_from_click(url: &str) {
     let req = Request::Browser {
         action: "open_url".into(),
         url: Some(url.into()),
     };
-    let reply = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(ipc::call(&ipc::socket_path(), &req)));
-    match reply {
+    match ipc::call(&ipc::socket_path(), &req).await {
         Ok(v) if v["ok"] == true => {}
         Ok(v) => eprintln!("notification click: {}", v["error"]),
         Err(e) => eprintln!("notification click: {e:#}"),
     }
 }
 
+/// Shows `n` without holding up the daemon loop; a notice with a URL waits for its click.
 fn notify(n: Notice) {
-    // the D-Bus call blocks; keep it off the daemon loop
-    std::thread::spawn(move || {
-        if let Err(e) = send_notice(&n) {
-            eprintln!("notification: {e}");
+    tokio::spawn(async move {
+        let shown = match zbus::Connection::session().await {
+            Ok(conn) => notify::show(conn, &n).await,
+            Err(e) => Err(e),
+        };
+        match (shown, &n.open_url) {
+            (Err(e), _) => eprintln!("notification: {e}"),
+            (Ok(shown), Some(url)) => {
+                if shown.clicked().await {
+                    open_from_click(url).await;
+                }
+            }
+            (Ok(_), None) => {}
         }
     });
 }
@@ -513,18 +498,6 @@ mod tests {
     use super::*;
     use crate::state::{Hours, Presence, State};
     use chrono::TimeZone;
-
-    #[test]
-    fn notification_server_is_reachable() {
-        // the Nix sandbox and CI have no session bus
-        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-            eprintln!("skipped: no session bus");
-            return;
-        }
-        // asks the server for its name, so the test shows no notification
-        let info = notify_rust::get_server_information();
-        assert!(info.is_ok(), "{:?}", info.err().map(|e| e.to_string()));
-    }
 
     #[tokio::test]
     async fn watch_prints_daemon_down() {
