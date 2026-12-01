@@ -386,9 +386,12 @@ impl Daemon {
             .past_week
             .filter(|(d, _)| *d == date)
             .map_or(0, |(_, s)| s);
-        let since = self.state.checkin_since.filter(|_| self.state.checked_in);
+        // the running session: People's open entry, else Cliq's check-in
+        let since = today
+            .and_then(|a| a.open_since)
+            .or(self.state.checkin_since.filter(|_| self.state.checked_in));
         self.state.hours = hours(
-            today.map_or(0, |a| a.completed_secs),
+            today.map_or(0, |a| a.closed_secs),
             past,
             since,
             now,

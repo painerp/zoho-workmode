@@ -623,3 +623,51 @@ async fn presence_uses_the_configured_message() {
     );
     assert_eq!(h.hits("POST", "/api/v2/statuses").await, 0);
 }
+
+async fn mount_entries(s: &MockServer, entries: Value) {
+    let v = serde_json::json!({"entries": entries, "firstIn": "-", "lastOut": "-", "totalHrs": "00:00", "status": ""});
+    Mock::given(method("GET"))
+        .and(path("/people/api/attendance/getAttendanceEntries"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(v))
+        .with_priority(1)
+        .mount(s)
+        .await;
+}
+
+#[tokio::test]
+async fn open_entry_runs_instead_of_the_cliq_session() {
+    let s = zoho_server().await;
+    // Cliq says checked in since 07:48
+    let _me = mount_me(&s, ME_IN).await;
+    mount_entries(
+        &s,
+        serde_json::json!([
+            {"checkIn": "01-12-2026 - 07:48", "checkOut": "01-12-2026 - 07:49"},
+            {"checkIn": "01-12-2026 - 10:00", "checkOut": "-"}
+        ]),
+    )
+    .await;
+    let h = start(
+        s,
+        config(true),
+        Local.with_ymd_and_hms(2026, 12, 1, 10, 30, 0).unwrap(),
+    )
+    .await;
+    // the closed minute plus the open entry's 30 min
+    assert_eq!(h.status().await["hours"]["today_secs"], 60 + 1800);
+}
+
+#[tokio::test]
+async fn cliq_session_runs_without_entries() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    mount_entries(&s, serde_json::json!([])).await;
+    // Cliq says checked in since 07:48 (checkin_time 1796107680000)
+    let h = start(
+        s,
+        config(true),
+        Local.with_ymd_and_hms(2026, 12, 1, 7, 58, 0).unwrap(),
+    )
+    .await;
+    assert_eq!(h.status().await["hours"]["today_secs"], 600);
+}

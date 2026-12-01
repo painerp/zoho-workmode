@@ -87,7 +87,10 @@ pub struct Presence {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttendanceDay {
-    pub completed_secs: u64,
+    /// sum of today's closed check-in/check-out pairs
+    pub closed_secs: u64,
+    /// check-in of the latest entry without a check-out
+    pub open_since: Option<i64>,
     pub last_checkout: Option<i64>,
 }
 
@@ -245,7 +248,7 @@ fn body_error(v: &Value) -> Option<String> {
         .map(|e| truncate(&e.to_string()))
 }
 
-/// People's local times ("2026-11-30 17:04:00", "30-11-2026 17:04"); "-" means none.
+/// People's local times ("2026-11-30 17:04:00", "30-11-2026 17:04", entries' "30-11-2026 - 17:04"); "-" means none.
 // shortcut: read as the system's local time, which is Europe/Berlin here and matches People's Europe/Brussels;
 // use People's `responseTimezone` (needs chrono-tz) if the machine ever runs in another zone
 fn parse_local(s: &str) -> Option<i64> {
@@ -255,10 +258,22 @@ fn parse_local(s: &str) -> Option<i64> {
         "%Y-%m-%d %H:%M",
         "%d-%m-%Y %H:%M:%S",
         "%d-%m-%Y %H:%M",
+        "%d-%m-%Y - %H:%M",
     ]
     .iter()
     .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())?;
     Some(dt.and_local_timezone(Local).earliest()?.timestamp())
+}
+
+/// An entry's time; `None` for "-", "" or a missing field (an open entry has no check-out yet).
+fn entry_time(entry: &Value, key: &str) -> Result<Option<i64>, ZohoError> {
+    let s = entry.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    if s.is_empty() || s == "-" {
+        return Ok(None);
+    }
+    parse_local(s)
+        .map(Some)
+        .ok_or_else(|| ZohoError::Api(format!("getAttendanceEntries: unexpected {key} {s:?}")))
 }
 
 async fn token_request(
@@ -670,23 +685,31 @@ impl ZohoClient {
             .map(drop)
     }
 
-    /// Today's completed hours and last check-out.
+    /// Today's entries: closed pairs, the open one, and the last check-out. `totalHrs` is not used: whether it
+    /// includes an open session is unknown, and the running time is added locally.
     pub async fn attendance_today(&mut self) -> Result<AttendanceDay, ZohoError> {
         let v = self.raw_get(Endpoint::Attendance).await?;
         let d = data(&v);
-        let field = |k: &str| d.get(k).and_then(Value::as_str);
-        let Some(total) = field("totalHrs") else {
+        let Some(entries) = d.get("entries").and_then(Value::as_array) else {
             return Err(ZohoError::Api(
-                "getAttendanceEntries: response has no totalHrs".into(),
+                "getAttendanceEntries: response has no entries".into(),
             ));
         };
+        let (mut closed_secs, mut open_since) = (0, None);
+        for e in entries {
+            match (entry_time(e, "checkIn")?, entry_time(e, "checkOut")?) {
+                (Some(start), Some(end)) => closed_secs += (end - start).max(0) as u64,
+                (Some(start), None) => open_since = open_since.max(Some(start)),
+                (None, _) => {}
+            }
+        }
         Ok(AttendanceDay {
-            completed_secs: parse_hm(total).ok_or_else(|| {
-                ZohoError::Api(format!(
-                    "getAttendanceEntries: unexpected totalHrs {total:?}"
-                ))
-            })?,
-            last_checkout: field("lastOut").and_then(parse_local),
+            closed_secs,
+            open_since,
+            last_checkout: d
+                .get("lastOut")
+                .and_then(Value::as_str)
+                .and_then(parse_local),
         })
     }
 }
@@ -947,8 +970,26 @@ mod tests {
         assert!(s.received_requests().await.unwrap().is_empty());
     }
 
+    async fn today_from(entries: Value) -> Result<AttendanceDay, ZohoError> {
+        let s = server_with_token().await;
+        let v = json!({"entries": entries, "firstIn": "-", "lastOut": "-", "totalHrs": "99:99", "status": ""});
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getAttendanceEntries"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(v))
+            .mount(&s)
+            .await;
+        client(&s, true).attendance_today().await
+    }
+
+    fn local_ts(d: u32, h: u32, m: u32) -> i64 {
+        Local
+            .with_ymd_and_hms(2026, 12, d, h, m, 0)
+            .unwrap()
+            .timestamp()
+    }
+
     #[tokio::test]
-    async fn attendance_today_parses_total() {
+    async fn attendance_today_parses_entries() {
         let s = server_with_token().await;
         Mock::given(method("GET"))
             .and(path("/people/api/attendance/getAttendanceEntries"))
@@ -956,7 +997,8 @@ mod tests {
             .mount(&s)
             .await;
         let day = client(&s, true).attendance_today().await.unwrap();
-        assert_eq!(day.completed_secs, 12600);
+        assert_eq!(day.closed_secs, 12600);
+        assert_eq!(day.open_since, None);
         assert_eq!(
             day.last_checkout,
             Some(
@@ -976,30 +1018,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_closed_pair_counts_its_length() {
+        let day = today_from(
+            json!([{"checkIn": "01-12-2026 - 07:48", "checkOut": "01-12-2026 - 07:49"}]),
+        )
+        .await
+        .unwrap();
+        // totalHrs ("99:99" here) is not used
+        assert_eq!((day.closed_secs, day.open_since), (60, None));
+    }
+
+    #[tokio::test]
+    async fn open_entry_is_the_running_session() {
+        let day = today_from(json!([
+            {"checkIn": "01-12-2026 - 07:48", "checkOut": "01-12-2026 - 07:49"},
+            {"checkIn": "01-12-2026 - 08:00", "checkOut": ""},
+            {"checkIn": "01-12-2026 - 10:00", "checkOut": "-"},
+            {"checkIn": "01-12-2026 - 09:00"}
+        ]))
+        .await
+        .unwrap();
+        // "-", "" and a missing checkOut are open; only the latest open entry runs
+        assert_eq!(
+            (day.closed_secs, day.open_since),
+            (60, Some(local_ts(1, 10, 0)))
+        );
+    }
+
+    #[tokio::test]
     async fn attendance_today_without_punches() {
-        let s = server_with_token().await;
-        let none = r#"{"firstIn":"-","lastOut":"-","totalHrs":"00:00","entries":[],"allowedToCheckIn":true,"status":"","responseTimezone":"Europe/Brussels"}"#;
-        Mock::given(method("GET"))
-            .and(path("/people/api/attendance/getAttendanceEntries"))
-            .respond_with(body(none))
-            .mount(&s)
-            .await;
-        let day = client(&s, true).attendance_today().await.unwrap();
+        let day = today_from(json!([])).await.unwrap();
         assert_eq!(
             day,
             AttendanceDay {
-                completed_secs: 0,
+                closed_secs: 0,
+                open_since: None,
                 last_checkout: None
             }
         );
     }
 
     #[tokio::test]
-    async fn attendance_today_without_total_is_an_error() {
+    async fn malformed_entry_time_is_an_error() {
+        let r =
+            today_from(json!([{"checkIn": "01/12/2026 7:48am", "checkOut": "01-12-2026 - 07:49"}]))
+                .await;
+        assert!(matches!(r, Err(ZohoError::Api(_))), "{r:?}");
+        let r = today_from(json!([{"checkIn": "01-12-2026 - 07:48", "checkOut": "later"}])).await;
+        assert!(matches!(r, Err(ZohoError::Api(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn attendance_today_without_entries_is_an_error() {
         let s = server_with_token().await;
         Mock::given(method("GET"))
             .and(path("/people/api/attendance/getAttendanceEntries"))
-            .respond_with(body(r#"{"entries":[]}"#))
+            .respond_with(body(r#"{"totalHrs":"00:00"}"#))
             .mount(&s)
             .await;
         assert!(matches!(
@@ -1016,6 +1090,7 @@ mod tests {
             .timestamp();
         assert_eq!(parse_local("2026-11-30 17:04:00"), Some(at));
         assert_eq!(parse_local("30-11-2026 17:04"), Some(at));
+        assert_eq!(parse_local("30-11-2026 - 17:04"), Some(at));
         assert_eq!(parse_local("-"), None);
         assert_eq!(parse_local(""), None);
     }
