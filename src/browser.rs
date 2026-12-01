@@ -214,11 +214,27 @@ async fn close_windows(pid: u32) -> anyhow::Result<()> {
 
 /// Closes the windows (at 0, 2, 4, 6 s), then SIGTERM at 8 s or as soon as a close cannot be confirmed; waits up
 /// to 10 s in all for the browser to exit. A window close is a normal quit that writes the session; LibreWolf
-/// treats SIGTERM like a crash and restores only from its 15 s recovery file.
+/// treats SIGTERM like a crash and restores only from its 15 s recovery file. Closing focuses each window, so focus
+/// then goes back to where the user was.
 pub async fn close(profile: &Path) -> anyhow::Result<()> {
     let Some(pid) = running_pid(profile) else {
         return Ok(());
     };
+    let before = (
+        hyprctl_json(&["activewindow", "-j"]).await,
+        hyprctl_json(&["activeworkspace", "-j"]).await,
+    );
+    let closed = close_pid(profile, pid).await;
+    if let (Ok(window), Ok(workspace)) = before
+        && let Ok(clients) = hyprctl_json(&["clients", "-j"]).await
+        && let Some(back) = focus_back(&window, &workspace, &clients)
+    {
+        _ = dispatch(&back).await;
+    }
+    closed
+}
+
+async fn close_pid(profile: &Path, pid: u32) -> anyhow::Result<()> {
     let mut sigterm_at = 80;
     for tick in 0..100 {
         if running_pid(profile).is_none() {
@@ -240,6 +256,28 @@ pub async fn close(profile: &Path) -> anyhow::Result<()> {
     bail!("work browser (pid {pid}) did not exit within 10 s")
 }
 
+/// Where focus goes after closing, from `hyprctl activewindow -j` / `activeworkspace -j` taken before and
+/// `clients -j` after: the window the user was on if it still exists, else their workspace; nothing if they were
+/// in the work browser themselves.
+fn focus_back(active_json: &str, workspace_json: &str, clients_json: &str) -> Option<String> {
+    let active: serde_json::Value = serde_json::from_str(active_json).ok()?;
+    if active["class"] == APP_ID {
+        return None;
+    }
+    if let Some(addr) = active["address"].as_str() {
+        let clients: Vec<serde_json::Value> =
+            serde_json::from_str(clients_json).unwrap_or_default();
+        if clients.iter().any(|c| c["address"] == addr) {
+            return Some(format!(r#"hl.dsp.focus({{ window = "address:{addr}" }})"#));
+        }
+    }
+    let workspace: serde_json::Value = serde_json::from_str(workspace_json).ok()?;
+    Some(format!(
+        "hl.dsp.focus({{ workspace = {} }})",
+        workspace["id"].as_i64()?
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +292,38 @@ mod tests {
             {"address":"0xd","class":"workmode-browser","pid":42}]"#;
         assert_eq!(work_windows(clients, 42), vec!["0xa", "0xd"]);
         assert!(work_windows("not json", 42).is_empty());
+    }
+
+    #[test]
+    fn focus_goes_back_to_the_prior_window() {
+        let active = r#"{"address":"0xa","class":"kitty"}"#;
+        let clients = r#"[{"address":"0xa","class":"kitty","pid":1}]"#;
+        assert_eq!(
+            focus_back(active, r#"{"id":3,"name":"3"}"#, clients).as_deref(),
+            Some(r#"hl.dsp.focus({ window = "address:0xa" })"#)
+        );
+    }
+
+    #[test]
+    fn focus_goes_back_to_the_workspace_when_the_window_is_gone() {
+        let active = r#"{"address":"0xa","class":"kitty"}"#;
+        let ws = r#"{"id":3,"name":"3"}"#;
+        assert_eq!(
+            focus_back(active, ws, "[]").as_deref(),
+            Some("hl.dsp.focus({ workspace = 3 })")
+        );
+        // no window was focused on that workspace
+        assert_eq!(
+            focus_back("{}", ws, "[]").as_deref(),
+            Some("hl.dsp.focus({ workspace = 3 })")
+        );
+    }
+
+    #[test]
+    fn no_focus_back_when_the_user_was_in_the_work_browser() {
+        let active = r#"{"address":"0xb","class":"workmode-browser"}"#;
+        assert_eq!(focus_back(active, r#"{"id":9,"name":"9"}"#, "[]"), None);
+        assert_eq!(focus_back("not json", "not json", "[]"), None);
     }
 
     #[test]
