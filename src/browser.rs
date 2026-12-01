@@ -113,6 +113,42 @@ async fn dispatch(lua: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Hands `url` to the running work browser (same profile, so Firefox's remoting opens it as a new tab there), or
+/// starts the browser with it on top of the restored session.
+pub fn open_url_argv(cfg: &Config, running: bool, first_run: bool, url: &str) -> Vec<String> {
+    let mut argv = launch_argv(cfg, first_run && !running);
+    if running {
+        argv.retain(|a| a != "--new-instance");
+    }
+    argv.push(url.to_string());
+    argv
+}
+
+pub async fn open_url(cfg: &Config, url: &str) -> anyhow::Result<()> {
+    let launching = LAUNCHED
+        .lock()
+        .unwrap()
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+    let running = launching || running_pid(&cfg.profile_dir).is_some();
+    let first_run = !running
+        && prepare_profile(&cfg.profile_dir)
+            .with_context(|| format!("preparing {}", cfg.profile_dir.display()))?;
+    let argv = open_url_argv(cfg, running, first_run, url);
+    // through systemd-run in both cases: should the hand-over find no instance, the new browser is not the daemon's child
+    let status = Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .await
+        .context("running systemd-run")?;
+    ensure!(status.success(), "systemd-run failed ({status})");
+    if running {
+        _ = focus().await;
+    } else {
+        *LAUNCHED.lock().unwrap() = Some(Instant::now());
+    }
+    Ok(())
+}
+
 pub async fn focus() -> anyhow::Result<()> {
     dispatch(&format!(
         r#"hl.dsp.focus({{ window = "class:^{APP_ID}$" }})"#
@@ -302,6 +338,27 @@ mod tests {
             "{argv:?}"
         );
         assert_eq!(argv[5], "librewolf");
+    }
+
+    #[test]
+    fn open_url_argv_when_not_running_appends_url() {
+        let argv = open_url_argv(&test_config(), false, true, "https://mail.example.com/");
+        // a fresh start: the restored session (or the start pages) plus the url
+        let mut want = launch_argv(&test_config(), true);
+        want.push("https://mail.example.com/".into());
+        assert_eq!(argv, want);
+    }
+
+    #[test]
+    fn open_url_argv_when_running_has_no_new_instance() {
+        let argv = open_url_argv(&test_config(), true, false, "https://mail.example.com/");
+        assert_launch_prefix(&argv);
+        assert!(!argv.iter().any(|a| a == "--new-instance"), "{argv:?}");
+        assert!(
+            !argv.iter().any(|a| a == "https://cliq.zoho.eu"),
+            "{argv:?}"
+        );
+        assert_eq!(argv.last().unwrap(), "https://mail.example.com/");
     }
 
     #[test]

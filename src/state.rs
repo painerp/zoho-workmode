@@ -41,12 +41,15 @@ pub struct Expected {
 pub struct Notice {
     pub title: String,
     pub body: String,
+    /// opened in the work browser when the notification is clicked
+    pub open_url: Option<String>,
 }
 
 fn notice(title: &str, body: impl Into<String>) -> Notice {
     Notice {
         title: title.into(),
         body: body.into(),
+        open_url: None,
     }
 }
 

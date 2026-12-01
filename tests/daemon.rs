@@ -33,6 +33,7 @@ struct FakeBrowser {
     opens: AtomicUsize,
     focuses: AtomicUsize,
     closes: AtomicUsize,
+    urls: Mutex<Vec<String>>,
 }
 
 struct Browser(Arc<FakeBrowser>);
@@ -58,6 +59,12 @@ impl BrowserOps for Browser {
         Box::pin(async {
             self.0.closes.fetch_add(1, SeqCst);
             self.0.running.store(false, SeqCst);
+            Ok(())
+        })
+    }
+    fn open_url<'a>(&'a self, url: &'a str) -> BoxFut<'a> {
+        Box::pin(async move {
+            self.0.urls.lock().unwrap().push(url.to_string());
             Ok(())
         })
     }
@@ -698,4 +705,29 @@ async fn presence_change_is_judged_by_the_configured_text() {
     assert_eq!(st["presence"]["code"], "available");
     assert_eq!(st["presence"]["message"], "Verfügbar");
     assert_eq!(h.notice_titles(), vec!["Status changed elsewhere"]);
+}
+
+#[tokio::test]
+async fn browser_open_url_calls_ops() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    let open = |url: Option<&str>| Request::Browser {
+        action: "open_url".into(),
+        url: url.map(String::from),
+    };
+    assert_eq!(
+        h.call(open(Some("https://mail.example.com/"))).await["ok"],
+        true
+    );
+    assert_eq!(
+        *h.browser.urls.lock().unwrap(),
+        vec!["https://mail.example.com/"]
+    );
+    // only web urls; anything else could be read as a browser flag
+    for bad in [Some("--profile=/tmp/x"), Some("file:///etc/passwd"), None] {
+        let r = h.call(open(bad)).await;
+        assert_eq!(r["ok"], false, "{bad:?}: {r}");
+    }
+    assert_eq!(h.browser.urls.lock().unwrap().len(), 1);
 }

@@ -31,6 +31,7 @@ pub trait BrowserOps {
     fn open(&self) -> BoxFut<'_>;
     fn focus(&self) -> BoxFut<'_>;
     fn close(&self) -> BoxFut<'_>;
+    fn open_url<'a>(&'a self, url: &'a str) -> BoxFut<'a>;
 }
 
 /// Everything the loop talks to, injectable so tests run without LibreWolf, D-Bus or real time.
@@ -481,13 +482,20 @@ impl Daemon {
             Request::Start => self.start_stop(true, reply).await,
             Request::Stop => self.start_stop(false, reply).await,
             Request::Presence { code } => self.set_presence(code, reply).await,
-            Request::Browser { action } => {
-                let r = match action.as_str() {
-                    "open" => self.browser.open().await,
-                    "focus" => self.browser.focus().await,
-                    "close" => self.browser.close().await,
+            Request::Browser { action, url } => {
+                let r = match (action.as_str(), url.as_deref()) {
+                    ("open", None) => self.browser.open().await,
+                    ("focus", None) => self.browser.focus().await,
+                    ("close", None) => self.browser.close().await,
+                    // the url ends up in the browser's argv: no flags, no local files
+                    ("open_url", Some(u))
+                        if u.starts_with("https://") || u.starts_with("http://") =>
+                    {
+                        self.browser.open_url(u).await
+                    }
+                    ("open_url", _) => Err(anyhow!("open_url needs an http(s) url")),
                     _ => Err(anyhow!(
-                        "unknown browser action {action:?} (use open, focus, close)"
+                        "unknown browser action {action:?} (use open, focus, close, or open_url with a url)"
                     )),
                 };
                 self.publish(false);

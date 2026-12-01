@@ -49,7 +49,11 @@ enum Cmd {
         code: String,
     },
     /// Open, focus or close the work browser
-    Browser { action: BrowserAction },
+    Browser {
+        action: BrowserAction,
+        /// `open-url` only
+        url: Option<String>,
+    },
     /// Poll Zoho now
     Refresh,
     /// Print the state as one JSON line now and on every change
@@ -64,7 +68,10 @@ enum Cmd {
     },
     /// Send one test notification the way the daemon does (no Zoho call)
     #[command(hide = true)]
-    NotifyTest,
+    NotifyTest {
+        /// opened in the work browser (through the daemon) when the notification is clicked
+        url: Option<String>,
+    },
     /// Print the raw Zoho JSON of one read call, bypassing the daemon
     Raw {
         what: RawWhat,
@@ -80,6 +87,8 @@ enum BrowserAction {
     Open,
     Focus,
     Close,
+    /// open a web page in the work browser
+    OpenUrl,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -118,13 +127,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             client_id,
             grant_code,
         } => return auth(&region, &client_id, &grant_code).await,
-        Cmd::NotifyTest => {
+        Cmd::NotifyTest { url } => {
             let n = Notice {
                 title: "Work mode: test".into(),
                 body: "Notifications work".into(),
+                open_url: url,
             };
-            let id = tokio::task::spawn_blocking(move || send_notice(&n)).await??;
+            let (id, click) = tokio::task::spawn_blocking(move || send_notice(&n)).await??;
             println!("sent, notification id {id}");
+            if let Some(click) = click {
+                println!("waiting for a click or for the notification to close");
+                _ = tokio::task::spawn_blocking(move || click.join()).await;
+            }
             return Ok(());
         }
         Cmd::Raw {
@@ -135,14 +149,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Start => Request::Start,
         Cmd::Stop => Request::Stop,
         Cmd::Presence { code } => Request::Presence { code },
-        Cmd::Browser { action } => {
-            let action = match action {
-                BrowserAction::Open => "open",
-                BrowserAction::Focus => "focus",
-                BrowserAction::Close => "close",
+        Cmd::Browser { action, url } => {
+            let action = match (action, &url) {
+                (BrowserAction::Open, None) => "open",
+                (BrowserAction::Focus, None) => "focus",
+                (BrowserAction::Close, None) => "close",
+                (BrowserAction::OpenUrl, Some(_)) => "open_url",
+                (BrowserAction::OpenUrl, None) => {
+                    bail!("open-url needs a url: workmode browser open-url https://…")
+                }
+                _ => bail!("only open-url takes a url"),
             };
             Request::Browser {
                 action: action.into(),
+                url,
             }
         }
         Cmd::Refresh => Request::Refresh,
@@ -341,16 +361,53 @@ impl BrowserOps for WorkBrowser {
     fn close(&self) -> BoxFut<'_> {
         Box::pin(browser::close(&self.0.profile_dir))
     }
+    fn open_url<'a>(&'a self, url: &'a str) -> BoxFut<'a> {
+        Box::pin(browser::open_url(&self.0, url))
+    }
 }
 
-/// Blocks on the D-Bus call; returns the server's notification id.
-fn send_notice(n: &Notice) -> Result<u32, notify_rust::error::Error> {
-    let handle = notify_rust::Notification::new()
-        .appname("Work mode")
-        .summary(&n.title)
-        .body(&n.body)
-        .show()?;
-    Ok(handle.id())
+/// Blocks on the D-Bus call; returns the server's notification id. A notice with a URL gets a default action, and a
+/// thread waits for the click to ask the daemon to open the URL.
+// shortcut: that thread lives until the notification is clicked or closed, one per such notification; fine for a
+// few mails a day, use one shared signal listener if notifications with URLs ever pile up
+fn send_notice(
+    n: &Notice,
+) -> Result<(u32, Option<std::thread::JoinHandle<()>>), notify_rust::error::Error> {
+    let mut note = notify_rust::Notification::new();
+    note.appname("Work mode").summary(&n.title).body(&n.body);
+    if n.open_url.is_some() {
+        note.action("default", "Open");
+    }
+    let handle = note.show()?;
+    let id = handle.id();
+    let click = n.open_url.clone().map(|url| {
+        std::thread::spawn(move || {
+            handle.wait_for_action(|action| {
+                if action == "default" {
+                    open_from_click(&url);
+                }
+            })
+        })
+    });
+    Ok((id, click))
+}
+
+/// The daemon owns the work browser, so a click goes through its socket.
+fn open_from_click(url: &str) {
+    let req = Request::Browser {
+        action: "open_url".into(),
+        url: Some(url.into()),
+    };
+    let reply = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|rt| rt.block_on(ipc::call(&ipc::socket_path(), &req)));
+    match reply {
+        Ok(v) if v["ok"] == true => {}
+        Ok(v) => eprintln!("notification click: {}", v["error"]),
+        Err(e) => eprintln!("notification click: {e:#}"),
+    }
 }
 
 fn notify(n: Notice) {

@@ -10,8 +10,15 @@ pub enum Request {
     Status,
     Start,
     Stop,
-    Presence { code: String },
-    Browser { action: String },
+    Presence {
+        code: String,
+    },
+    Browser {
+        action: String,
+        /// `open_url` only
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     Refresh,
     Watch,
 }
