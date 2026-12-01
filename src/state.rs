@@ -80,15 +80,12 @@ pub fn notices(
             .as_ref()
             .is_some_and(|(code, deadline)| *code == b.code && now <= *deadline);
         if !own && now >= expected.presence_quiet_until {
-            let label = presence_label(&b.code);
-            out.push(notice(
-                "Status changed elsewhere",
-                if label == "Unknown" {
-                    b.message.as_str()
-                } else {
-                    label
-                },
-            ));
+            let text = if b.message.is_empty() {
+                presence_label(&b.code)
+            } else {
+                b.message.as_str()
+            };
+            out.push(notice("Status changed elsewhere", text));
         }
     }
     out
@@ -284,14 +281,20 @@ mod tests {
 
     #[test]
     fn presence_elsewhere_notifies() {
-        let next = State {
+        let next = |message: &str| State {
             presence: Some(Presence {
                 code: "dnd".into(),
-                message: "Do not disturb".into(),
+                message: message.into(),
             }),
             ..sample()
         };
-        let n = notices(Some(&sample()), &next, &none(), NOW, hm);
+        // Zoho's own text, as the user sees it in Cliq
+        let n = notices(Some(&sample()), &next("Nicht stören"), &none(), NOW, hm);
+        assert_eq!(
+            titles(&n),
+            vec![("Status changed elsewhere", "Nicht stören")]
+        );
+        let n = notices(Some(&sample()), &next(""), &none(), NOW, hm);
         assert_eq!(
             titles(&n),
             vec![("Status changed elsewhere", "Do not disturb")]
