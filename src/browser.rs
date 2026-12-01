@@ -50,9 +50,17 @@ pub fn prepare_profile(profile: &Path) -> io::Result<bool> {
 
 /// Its own transient unit, so the browser survives a daemon restart.
 pub fn launch_argv(cfg: &Config, first_run: bool) -> Vec<String> {
-    let mut argv: Vec<String> = ["systemd-run", "--user", "--collect", "--quiet", "--"]
-        .map(String::from)
-        .to_vec();
+    let mut argv: Vec<String> = [
+        // no ${VAR}/$$ expansion: systemd would rewrite a `$` in a URL
+        "systemd-run",
+        "--user",
+        "--collect",
+        "--quiet",
+        "--expand-environment=no",
+        "--",
+    ]
+    .map(String::from)
+    .to_vec();
     argv.push(cfg.browser.clone());
     argv.extend([
         "--profile".into(),
@@ -325,9 +333,17 @@ mod tests {
     }
 
     fn assert_launch_prefix(argv: &[String]) {
+        // no ${VAR}/$$ expansion by systemd: a URL with `$` must reach the browser unchanged
         assert_eq!(
-            argv[..5],
-            ["systemd-run", "--user", "--collect", "--quiet", "--"]
+            argv[..6],
+            [
+                "systemd-run",
+                "--user",
+                "--collect",
+                "--quiet",
+                "--expand-environment=no",
+                "--"
+            ]
         );
         assert!(
             argv.windows(2).any(|w| w == ["--name", "workmode-browser"]),
@@ -337,7 +353,7 @@ mod tests {
             argv.windows(2).any(|w| w == ["--profile", "/p"]),
             "{argv:?}"
         );
-        assert_eq!(argv[5], "librewolf");
+        assert_eq!(argv[6], "librewolf");
     }
 
     #[test]
