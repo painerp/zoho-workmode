@@ -65,6 +65,8 @@ pub struct MeInfo {
     pub checkin_since: Option<i64>,
     pub checkin_text: String,
     pub checkin_allowed: bool,
+    /// needed for People's user report
+    pub email: Option<String>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
@@ -166,30 +168,37 @@ fn truncate(s: &str) -> String {
     s.chars().take(300).collect()
 }
 
-pub(crate) fn parse_me(v: &Value) -> MeInfo {
+/// Only the boolean `checkin_status` tells the state: `checkin_status_text` is localized ("Zum Einchecken
+/// vorgesehen" while out), so anything else is an error, never a guess.
+pub(crate) fn parse_me(v: &Value) -> Result<MeInfo, ZohoError> {
     let d = data(v);
+    let Some(checked_in) = d.get("checkin_status").and_then(Value::as_bool) else {
+        return Err(ZohoError::Api(
+            "me: checkin_status is missing or not a boolean".into(),
+        ));
+    };
     let text = d
         .get("checkin_status_text")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
-        .to_string();
-    let checked_in = as_bool(d.get("checkin_status"))
-        .unwrap_or(!text.is_empty() && !text.eq_ignore_ascii_case("out"));
-    let checkin_since = as_i64(d.get("checkin_time"))
-        .filter(|&ms| checked_in && ms > 0)
-        .map(|ms| ms / 1000);
-    let checkin_text = match (text.is_empty(), checked_in) {
-        (false, _) => text,
-        (true, true) => "In".into(),
-        (true, false) => "Out".into(),
-    };
-    MeInfo {
+        .trim();
+    Ok(MeInfo {
         checked_in,
-        checkin_since,
-        checkin_text,
+        checkin_since: as_i64(d.get("checkin_time"))
+            .filter(|&ms| checked_in && ms > 0)
+            .map(|ms| ms / 1000),
+        checkin_text: match (text.is_empty(), checked_in) {
+            (false, _) => text.to_string(),
+            (true, true) => "In".into(),
+            (true, false) => "Out".into(),
+        },
         checkin_allowed: as_bool(d.get("checkin_allowed")).unwrap_or(true),
-    }
+        email: d
+            .get("email_id")
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty())
+            .map(String::from),
+    })
 }
 
 /// People reports errors in the body, often with HTTP 200.
@@ -443,12 +452,7 @@ impl ZohoClient {
     }
 
     pub async fn me(&mut self) -> Result<MeInfo, ZohoError> {
-        let v = self.raw_get(Endpoint::Me, None).await?;
-        let d = data(&v);
-        if d.get("checkin_status").is_none() && d.get("checkin_status_text").is_none() {
-            return Err(ZohoError::Api("me: response has no checkin_status".into()));
-        }
-        Ok(parse_me(&v))
+        parse_me(&self.raw_get(Endpoint::Me, None).await?)
     }
 
     async fn attendance_write(&mut self, ep: Endpoint, action: &str) -> Result<(), ZohoError> {
@@ -604,9 +608,10 @@ mod tests {
             .await;
         let me = client(&s, true).me().await.unwrap();
         assert!(me.checked_in);
-        assert_eq!(me.checkin_since, Some(1764486720));
-        assert_eq!(me.checkin_text, "Remote In");
+        assert_eq!(me.checkin_since, Some(1796107680));
+        assert_eq!(me.checkin_text, "Eingeloggt");
         assert!(me.checkin_allowed);
+        assert_eq!(me.email.as_deref(), Some("jane.doe@example.com"));
         let reqs = s.received_requests().await.unwrap();
         let me_req = reqs.iter().find(|r| r.url.path() == "/api/v2/me").unwrap();
         assert_eq!(
@@ -624,30 +629,33 @@ mod tests {
             .mount(&s)
             .await;
         let me = client(&s, true).me().await.unwrap();
+        // the localized out-text must not read as "in"
         assert!(!me.checked_in);
+        assert_eq!(me.checkin_text, "Zum Einchecken vorgesehen");
         assert_eq!(me.checkin_since, None);
     }
 
     #[test]
-    fn checked_in_status_variants() {
-        let cases = [
-            (json!({"checkin_status": true}), true),
-            (json!({"checkin_status": "1"}), true),
-            (json!({"checkin_status": "IN"}), true),
-            (json!({"checkin_status": "false"}), false),
-            (
-                json!({"checkin_status": "out", "checkin_status_text": "Remote In"}),
-                false,
-            ),
-            (
-                json!({"checkin_status": "weird", "checkin_status_text": "Remote In"}),
-                true,
-            ),
-            (json!({"checkin_status_text": "Out"}), false),
-            (json!({}), false),
-        ];
-        for (v, want) in cases {
-            assert_eq!(parse_me(&v).checked_in, want, "{v}");
+    fn checked_in_only_from_boolean() {
+        assert!(
+            parse_me(&json!({"checkin_status": true}))
+                .unwrap()
+                .checked_in
+        );
+        assert!(
+            !parse_me(&json!({"checkin_status": false, "checkin_status_text": "Remote In"}))
+                .unwrap()
+                .checked_in
+        );
+        for v in [
+            json!({"checkin_status": "1"}),
+            json!({"checkin_status": "true"}),
+            json!({"checkin_status": 1}),
+            json!({"checkin_status_text": "Remote In"}),
+            json!({"checkin_status_text": "Out"}),
+            json!({}),
+        ] {
+            assert!(matches!(parse_me(&v), Err(ZohoError::Api(_))), "{v}");
         }
     }
 

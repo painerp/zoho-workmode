@@ -1,1 +1,1 @@
-{"id":"60001234","name":"Test User","checkin_status_text":"Out","checkin_time":1764486720000,"checkin_allowed":true}
+{"checkin_allowed":true,"checkin_status":false,"checkin_status_text":"Zum Einchecken vorgesehen","duration":0,"email_id":"jane.doe@example.com","employee_id":"1001","language":"German","name":"Jane Doe","timezone":"Europe/Brussels","timeoffset":3600000,"status":{"code":"3","id":"100000000000001","message":"Bei der Arbeit"}}

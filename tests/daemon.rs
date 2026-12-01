@@ -233,7 +233,7 @@ async fn status_reflects_zoho() {
     let st = h.status().await;
     assert_eq!(st["daemon_running"], true);
     assert_eq!(st["checked_in"], true);
-    assert_eq!(st["checkin_text"], "Remote In");
+    assert_eq!(st["checkin_text"], "Eingeloggt");
     assert_eq!(st["presence"]["code"], "available");
     assert_eq!(st["hours"]["daily_target_secs"], 28800);
     // a daemon (re)started while checked in announces nothing
@@ -258,7 +258,7 @@ async fn start_when_not_allowed_still_opens_browser() {
     let s = zoho_server().await;
     let _me = mount_me(
         &s,
-        r#"{"checkin_status_text":"Out","checkin_allowed":false}"#,
+        r#"{"checkin_status":false,"checkin_status_text":"Zum Einchecken vorgesehen","checkin_allowed":false}"#,
     )
     .await;
     let h = start(s, config(true), monday(10, 0)).await;
