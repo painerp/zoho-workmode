@@ -631,20 +631,20 @@ impl ZohoClient {
         })
     }
 
-    pub async fn set_presence(&mut self, code: &str) -> Result<(), ZohoError> {
+    /// Sets the saved status whose text is `message` (saved statuses carry no code), creating it once if missing.
+    pub async fn set_presence(&mut self, code: &str, message: &str) -> Result<(), ZohoError> {
         if !PRESENCE_CODES.contains(&code) {
             return Err(ZohoError::Api(format!(
                 "unknown presence code {code:?} (use {})",
                 PRESENCE_CODES.join(", ")
             )));
         }
-        let label = presence_label(code);
         let list = self.raw_get(Endpoint::Statuses).await?;
         let saved = data(&list)
             .as_array()
             .and_then(|a| {
                 a.iter()
-                    .find(|s| s.get("message").and_then(Value::as_str) == Some(label))
+                    .find(|s| s.get("message").and_then(Value::as_str) == Some(message))
             })
             .and_then(id_of);
         let id = match saved {
@@ -657,7 +657,7 @@ impl ZohoClient {
                         Method::POST,
                         url,
                         &[],
-                        Some(json!({"code": code, "message": label})),
+                        Some(json!({"code": code, "message": message})),
                     )
                     .await?;
                 id_of(data(&created))
@@ -893,7 +893,7 @@ mod tests {
             .mount(&s)
             .await;
         Mock::given(method("PUT"))
-            .and(path("/api/v2/statuses/7/set"))
+            .and(path("/api/v2/statuses/100000000000001/set"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&s)
@@ -904,7 +904,10 @@ mod tests {
             .expect(0)
             .mount(&s)
             .await;
-        client(&s, true).set_presence("busy").await.unwrap();
+        client(&s, true)
+            .set_presence("busy", "Bei der Arbeit")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -917,25 +920,28 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v2/statuses"))
-            .and(body_json(json!({"code":"dnd","message":"Do not disturb"})))
+            .and(body_json(json!({"code":"dnd","message":"Nicht stören"})))
             .respond_with(body(STATUS_CREATED))
             .expect(1)
             .mount(&s)
             .await;
         Mock::given(method("PUT"))
-            .and(path("/api/v2/statuses/42/set"))
+            .and(path("/api/v2/statuses/100000000000002/set"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
             .mount(&s)
             .await;
-        client(&s, true).set_presence("dnd").await.unwrap();
+        client(&s, true)
+            .set_presence("dnd", "Nicht stören")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn set_presence_rejects_unknown_code() {
         let s = server_with_token().await;
         assert!(matches!(
-            client(&s, true).set_presence("lunch").await,
+            client(&s, true).set_presence("lunch", "Mittag").await,
             Err(ZohoError::Api(_))
         ));
         assert!(s.received_requests().await.unwrap().is_empty());

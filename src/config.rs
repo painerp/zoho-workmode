@@ -1,6 +1,7 @@
 use anyhow::{Context, bail};
 use chrono::Weekday;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,8 @@ pub struct Config {
     pub browser: String,
     pub credentials_file: PathBuf,
     pub attendance_writes: bool,
+    /// Cliq status text per presence code; saved statuses are matched by this text
+    pub presence_messages: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +42,8 @@ struct RawConfig {
     credentials_file: PathBuf,
     #[serde(default)]
     attendance_writes: bool,
+    #[serde(default)]
+    presence_messages: BTreeMap<String, String>,
 }
 
 fn d_region() -> String {
@@ -79,6 +84,33 @@ fn weekday(s: &str) -> anyhow::Result<Weekday> {
     })
 }
 
+/// The texts of the user's (German) Cliq statuses.
+pub fn default_presence_messages() -> BTreeMap<String, String> {
+    [
+        ("available", "Verfügbar"),
+        ("busy", "Bei der Arbeit"),
+        ("away", "Abwesend"),
+        ("dnd", "Nicht stören"),
+        ("invisible", "Unsichtbar"),
+    ]
+    .map(|(code, msg)| (code.to_string(), msg.to_string()))
+    .into()
+}
+
+/// The defaults with the configured texts on top; only the five presence codes are allowed.
+fn presence_messages(custom: BTreeMap<String, String>) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut all = default_presence_messages();
+    for (code, msg) in custom {
+        if !all.contains_key(&code) {
+            bail!(
+                "unknown presence code {code:?} in presence_messages (use available, busy, away, dnd, invisible)"
+            );
+        }
+        all.insert(code, msg);
+    }
+    Ok(all)
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text =
@@ -100,6 +132,7 @@ impl Config {
             browser: r.browser,
             credentials_file: r.credentials_file,
             attendance_writes: r.attendance_writes,
+            presence_messages: presence_messages(r.presence_messages)?,
         })
     }
 }
@@ -147,6 +180,7 @@ pub(crate) fn test_config() -> Config {
         browser: "librewolf".into(),
         credentials_file: PathBuf::from("/c"),
         attendance_writes: false,
+        presence_messages: default_presence_messages(),
     }
 }
 
@@ -174,6 +208,9 @@ mod tests {
         assert_eq!(c.start_pages, vec!["https://cliq.zoho.eu"]);
         assert_eq!(c.browser, "librewolf");
         assert!(!c.attendance_writes);
+        assert_eq!(c.presence_messages.len(), 5);
+        assert_eq!(c.presence_messages["busy"], "Bei der Arbeit");
+        assert_eq!(c.presence_messages["dnd"], "Nicht stören");
         assert_eq!(c.profile_dir, PathBuf::from("/p"));
         assert_eq!(c.credentials_file, PathBuf::from("/c"));
     }
@@ -198,5 +235,23 @@ mod tests {
         assert_eq!(creds.client_secret, "s3cret");
         let dbg = format!("{creds:?}");
         assert!(!dbg.contains("s3cret") && !dbg.contains("r3fresh"), "{dbg}");
+    }
+
+    #[test]
+    fn config_presence_messages_override_defaults() {
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[presence_messages]\nbusy=\"Beschäftigt\"",
+        );
+        let c = Config::load(f.path()).unwrap();
+        assert_eq!(c.presence_messages["busy"], "Beschäftigt");
+        assert_eq!(c.presence_messages["available"], "Verfügbar");
+    }
+
+    #[test]
+    fn config_rejects_unknown_presence_code() {
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[presence_messages]\nlunch=\"Mittag\"",
+        );
+        assert!(Config::load(f.path()).is_err());
     }
 }

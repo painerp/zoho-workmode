@@ -584,7 +584,8 @@ impl Daemon {
             ))));
             return;
         }
-        let r = self.zoho.set_presence(&code).await;
+        let message = self.cfg.presence_messages[&code].clone();
+        let r = self.zoho.set_presence(&code, &message).await;
         let r = r.map_err(|e| self.command_error(&e));
         if r.is_ok() {
             self.expected.presence = Some((code, self.ts() + self.window()));

@@ -1,1 +1,1 @@
-{"data":[{"id":"3","code":"available","message":"Available"},{"id":"7","code":"busy","message":"Busy"},{"id":"9","code":"away","message":"At lunch"}]}
+{"data":[{"id":"100000000000000","message":"Verfügbar"},{"id":"100000000000001","message":"Bei der Arbeit"}],"type":"status_message","url":"/api/v2/statuses"}

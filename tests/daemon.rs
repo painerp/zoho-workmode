@@ -20,6 +20,7 @@ const STATUS_CURRENT: &str = include_str!("fixtures/status_current.json");
 const ATTENDANCE: &str = include_str!("fixtures/attendance_day.json");
 const TOKEN: &str = include_str!("fixtures/token.json");
 const USER_REPORT: &str = include_str!("fixtures/user_report.json");
+const STATUSES: &str = include_str!("fixtures/statuses.json");
 
 fn body(s: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(s, "application/json")
@@ -90,6 +91,7 @@ fn config(writes: bool) -> Config {
         browser: "librewolf".into(),
         credentials_file: "/nonexistent/credentials".into(),
         attendance_writes: writes,
+        presence_messages: workmode::config::default_presence_messages(),
     }
 }
 
@@ -240,7 +242,7 @@ async fn status_reflects_zoho() {
     assert_eq!(st["daemon_running"], true);
     assert_eq!(st["checked_in"], true);
     assert_eq!(st["checkin_text"], "Eingeloggt");
-    assert_eq!(st["presence"]["code"], "available");
+    assert_eq!(st["presence"]["code"], "busy");
     assert_eq!(st["hours"]["daily_target_secs"], 28800);
     // a daemon (re)started while checked in announces nothing
     assert!(h.notice_titles().is_empty());
@@ -427,7 +429,7 @@ async fn rate_limited_endpoint_not_polled() {
     assert_eq!(h.hits("GET", "/api/v2/me").await, 1);
     assert!(st["rate_limited_until"].as_i64().is_some(), "{st}");
     assert_eq!(st["error"]["kind"], "rate_limited");
-    assert_eq!(st["presence"]["code"], "available");
+    assert_eq!(st["presence"]["code"], "busy");
     assert_eq!(h.notice_titles(), vec!["Work mode: rate limited"]);
 }
 
@@ -591,4 +593,33 @@ async fn repeated_start_sends_one_checkin() {
     *h.clock.lock().unwrap() = monday(10, 11);
     assert_eq!(h.call(Request::Start).await["ok"], true);
     assert_eq!(h.hits("PUT", "/api/v2/me/checkin").await, 2);
+}
+
+#[tokio::test]
+async fn presence_uses_the_configured_message() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/statuses"))
+        .respond_with(body(STATUSES))
+        .mount(&s)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v2/statuses/100000000000001/set"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&s)
+        .await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    let r = h
+        .call(Request::Presence {
+            code: "busy".into(),
+        })
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    // "busy" is the saved "Bei der Arbeit": set it, create nothing
+    assert_eq!(
+        h.hits("PUT", "/api/v2/statuses/100000000000001/set").await,
+        1
+    );
+    assert_eq!(h.hits("POST", "/api/v2/statuses").await, 0);
 }
