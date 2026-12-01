@@ -40,6 +40,8 @@ pub enum Endpoint {
     Statuses,
     StatusSet,
     Attendance,
+    /// People's attendance report (past days of the week)
+    Report,
     /// the OAuth token endpoint
     Token,
 }
@@ -243,11 +245,19 @@ fn body_error(v: &Value) -> Option<String> {
         .map(|e| truncate(&e.to_string()))
 }
 
+/// People's local times ("2026-11-30 17:04:00", "30-11-2026 17:04"); "-" means none.
+// shortcut: read as the system's local time, which is Europe/Berlin here and matches People's Europe/Brussels;
+// use People's `responseTimezone` (needs chrono-tz) if the machine ever runs in another zone
 fn parse_local(s: &str) -> Option<i64> {
     let s = s.trim();
-    let dt = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
-        .ok()?;
+    let dt = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+    ]
+    .iter()
+    .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())?;
     Some(dt.and_local_timezone(Local).earliest()?.timestamp())
 }
 
@@ -519,39 +529,72 @@ impl ZohoClient {
     }
 
     /// The raw JSON of one read call; refuses every endpoint that writes.
-    pub async fn raw_get(
-        &mut self,
-        ep: Endpoint,
-        day: Option<NaiveDate>,
-    ) -> Result<Value, ZohoError> {
+    pub async fn raw_get(&mut self, ep: Endpoint) -> Result<Value, ZohoError> {
         let cliq = &self.bases.cliq;
-        let (url, query) = match ep {
-            Endpoint::Me => (
-                format!("{cliq}/api/v2/me"),
-                vec![("source", "remote_tools".to_string())],
-            ),
-            Endpoint::StatusCurrent => (format!("{cliq}/api/v2/statuses/current"), vec![]),
-            Endpoint::Statuses => (format!("{cliq}/api/v2/statuses"), vec![]),
-            Endpoint::Attendance => {
-                let day = day.unwrap_or_else(|| Local::now().date_naive());
-                (
-                    format!(
-                        "{}/people/api/attendance/getAttendanceEntries",
-                        self.bases.people
-                    ),
-                    vec![
-                        ("date", day.format("%Y-%m-%d").to_string()),
-                        ("dateFormat", "yyyy-MM-dd".to_string()),
-                    ],
-                )
+        let url = match ep {
+            Endpoint::Me => {
+                return self
+                    .call(
+                        ep,
+                        Method::GET,
+                        format!("{cliq}/api/v2/me"),
+                        &[("source", "remote_tools".into())],
+                        None,
+                    )
+                    .await;
             }
+            Endpoint::StatusCurrent => format!("{cliq}/api/v2/statuses/current"),
+            Endpoint::Statuses => format!("{cliq}/api/v2/statuses"),
+            // today, your own: any `date` makes People fail with 7200, and no `emailId` means your own data
+            Endpoint::Attendance => format!(
+                "{}/people/api/attendance/getAttendanceEntries",
+                self.bases.people
+            ),
             _ => return Err(ZohoError::Api(format!("{ep:?} is not a read endpoint"))),
         };
-        self.call(ep, Method::GET, url, &query, None).await
+        self.call(ep, Method::GET, url, &[], None).await
+    }
+
+    /// People's attendance report for `from..=to` (`{"YYYY-MM-DD": {"TotalHours": "HH:MM", …}, …}`).
+    pub async fn raw_report(
+        &mut self,
+        from: NaiveDate,
+        to: NaiveDate,
+        email: &str,
+    ) -> Result<Value, ZohoError> {
+        let url = format!("{}/people/api/attendance/getUserReport", self.bases.people);
+        let query = [
+            ("sdate", from.format("%Y-%m-%d").to_string()),
+            ("edate", to.format("%Y-%m-%d").to_string()),
+            ("dateFormat", "yyyy-MM-dd".to_string()),
+            ("emailId", email.to_string()),
+        ];
+        self.call(Endpoint::Report, Method::GET, url, &query, None)
+            .await
+    }
+
+    /// Completed seconds over `from..=to`; days without punches ("00:00" or "-") count as nothing.
+    pub async fn report_secs(
+        &mut self,
+        from: NaiveDate,
+        to: NaiveDate,
+        email: &str,
+    ) -> Result<u64, ZohoError> {
+        let v = self.raw_report(from, to, email).await?;
+        let Some(days) = data(&v).as_object() else {
+            return Err(ZohoError::Api(
+                "getUserReport: expected an object keyed by date".into(),
+            ));
+        };
+        Ok(days
+            .iter()
+            .filter(|(day, _)| NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
+            .filter_map(|(_, d)| d.get("TotalHours")?.as_str().and_then(parse_hm))
+            .sum())
     }
 
     pub async fn me(&mut self) -> Result<MeInfo, ZohoError> {
-        parse_me(&self.raw_get(Endpoint::Me, None).await?)
+        parse_me(&self.raw_get(Endpoint::Me).await?)
     }
 
     async fn attendance_write(&mut self, ep: Endpoint, action: &str) -> Result<(), ZohoError> {
@@ -571,7 +614,7 @@ impl ZohoClient {
     }
 
     pub async fn presence(&mut self) -> Result<Presence, ZohoError> {
-        let v = self.raw_get(Endpoint::StatusCurrent, None).await?;
+        let v = self.raw_get(Endpoint::StatusCurrent).await?;
         let d = data(&v);
         let Some(code) = d.get("code").and_then(Value::as_str) else {
             return Err(ZohoError::Api(
@@ -596,7 +639,7 @@ impl ZohoClient {
             )));
         }
         let label = presence_label(code);
-        let list = self.raw_get(Endpoint::Statuses, None).await?;
+        let list = self.raw_get(Endpoint::Statuses).await?;
         let saved = data(&list)
             .as_array()
             .and_then(|a| {
@@ -627,12 +670,22 @@ impl ZohoClient {
             .map(drop)
     }
 
-    pub async fn attendance_day(&mut self, day: NaiveDate) -> Result<AttendanceDay, ZohoError> {
-        let v = self.raw_get(Endpoint::Attendance, Some(day)).await?;
+    /// Today's completed hours and last check-out.
+    pub async fn attendance_today(&mut self) -> Result<AttendanceDay, ZohoError> {
+        let v = self.raw_get(Endpoint::Attendance).await?;
         let d = data(&v);
         let field = |k: &str| d.get(k).and_then(Value::as_str);
+        let Some(total) = field("totalHrs") else {
+            return Err(ZohoError::Api(
+                "getAttendanceEntries: response has no totalHrs".into(),
+            ));
+        };
         Ok(AttendanceDay {
-            completed_secs: field("totalHrs").and_then(parse_hm).unwrap_or(0),
+            completed_secs: parse_hm(total).ok_or_else(|| {
+                ZohoError::Api(format!(
+                    "getAttendanceEntries: unexpected totalHrs {total:?}"
+                ))
+            })?,
             last_checkout: field("lastOut").and_then(parse_local),
         })
     }
@@ -651,6 +704,7 @@ mod tests {
     const STATUSES: &str = include_str!("../tests/fixtures/statuses.json");
     const STATUS_CREATED: &str = include_str!("../tests/fixtures/status_created.json");
     const ATTENDANCE: &str = include_str!("../tests/fixtures/attendance_day.json");
+    const USER_REPORT: &str = include_str!("../tests/fixtures/user_report.json");
     const TOKEN: &str = include_str!("../tests/fixtures/token.json");
 
     fn body(s: &str) -> ResponseTemplate {
@@ -888,19 +942,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attendance_parses_total() {
+    async fn attendance_today_parses_total() {
         let s = server_with_token().await;
         Mock::given(method("GET"))
             .and(path("/people/api/attendance/getAttendanceEntries"))
-            .and(query_param("date", "2026-11-30"))
-            .and(query_param("dateFormat", "yyyy-MM-dd"))
             .respond_with(body(ATTENDANCE))
             .mount(&s)
             .await;
-        let day = client(&s, true)
-            .attendance_day(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap())
-            .await
-            .unwrap();
+        let day = client(&s, true).attendance_today().await.unwrap();
         assert_eq!(day.completed_secs, 12600);
         assert_eq!(
             day.last_checkout,
@@ -916,7 +965,96 @@ mod tests {
             .iter()
             .find(|r| r.url.path().ends_with("getAttendanceEntries"))
             .unwrap();
-        assert!(!req.url.query_pairs().any(|(k, _)| k == "emailId"));
+        // any `date` makes People fail with 7200; no `emailId` means your own data
+        assert_eq!(req.url.query(), None);
+    }
+
+    #[tokio::test]
+    async fn attendance_today_without_punches() {
+        let s = server_with_token().await;
+        let none = r#"{"firstIn":"-","lastOut":"-","totalHrs":"00:00","entries":[],"allowedToCheckIn":true,"status":"","responseTimezone":"Europe/Brussels"}"#;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getAttendanceEntries"))
+            .respond_with(body(none))
+            .mount(&s)
+            .await;
+        let day = client(&s, true).attendance_today().await.unwrap();
+        assert_eq!(
+            day,
+            AttendanceDay {
+                completed_secs: 0,
+                last_checkout: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn attendance_today_without_total_is_an_error() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getAttendanceEntries"))
+            .respond_with(body(r#"{"entries":[]}"#))
+            .mount(&s)
+            .await;
+        assert!(matches!(
+            client(&s, true).attendance_today().await,
+            Err(ZohoError::Api(_))
+        ));
+    }
+
+    #[test]
+    fn parse_local_formats() {
+        let at = Local
+            .with_ymd_and_hms(2026, 11, 30, 17, 4, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(parse_local("2026-11-30 17:04:00"), Some(at));
+        assert_eq!(parse_local("30-11-2026 17:04"), Some(at));
+        assert_eq!(parse_local("-"), None);
+        assert_eq!(parse_local(""), None);
+    }
+
+    #[tokio::test]
+    async fn report_sums_total_hours() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getUserReport"))
+            .and(query_param("sdate", "2026-11-23"))
+            .and(query_param("edate", "2026-11-28"))
+            .and(query_param("dateFormat", "yyyy-MM-dd"))
+            .and(query_param("emailId", "jane.doe@example.com"))
+            .respond_with(body(USER_REPORT))
+            .mount(&s)
+            .await;
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let secs = client(&s, true)
+            .report_secs(d(23), d(28), "jane.doe@example.com")
+            .await
+            .unwrap();
+        // 07:30 + 01:21 + 06:09; "00:00" and "-" count as nothing
+        assert_eq!(secs, 15 * 3600);
+    }
+
+    #[tokio::test]
+    async fn report_rate_limit_locks_five_minutes() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getUserReport"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&s)
+            .await;
+        let d = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let before = unix_now();
+        let Err(ZohoError::RateLimited { until }) = client(&s, true)
+            .report_secs(d, d, "jane.doe@example.com")
+            .await
+        else {
+            panic!("expected RateLimited")
+        };
+        assert!(
+            (before + 300..=unix_now() + 300).contains(&until),
+            "{until}"
+        );
     }
 
     #[tokio::test]
@@ -929,9 +1067,7 @@ mod tests {
             .mount(&s)
             .await;
         let before = unix_now();
-        let r = client(&s, true)
-            .attendance_day(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap())
-            .await;
+        let r = client(&s, true).attendance_today().await;
         let Err(ZohoError::RateLimited { until }) = r else {
             panic!("expected RateLimited, got {r:?}")
         };
@@ -954,9 +1090,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(status).set_body_json(err))
             .mount(s)
             .await;
-        client(s, true)
-            .attendance_day(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap())
-            .await
+        client(s, true).attendance_today().await
     }
 
     #[tokio::test]

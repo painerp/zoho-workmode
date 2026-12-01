@@ -2,7 +2,7 @@ use crate::browser;
 use crate::config::{Config, Credentials};
 use crate::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
 use crate::ipc::{self, Request};
-use crate::state::Notice;
+use crate::state::{Notice, error_info};
 use crate::zoho::{self, Bases, Endpoint, PRESENCE_CODES, ZohoClient};
 use anyhow::{Context, bail};
 use chrono::{Local, NaiveDate, TimeZone};
@@ -65,8 +65,8 @@ enum Cmd {
     /// Print the raw Zoho JSON of one read call, bypassing the daemon
     Raw {
         what: RawWhat,
-        /// Day for `attendance` (default today)
-        date: Option<NaiveDate>,
+        /// `report` only: first and last day (YYYY-MM-DD)
+        dates: Vec<NaiveDate>,
         #[arg(long)]
         config: PathBuf,
     },
@@ -84,7 +84,10 @@ enum RawWhat {
     Me,
     Status,
     Statuses,
+    /// today's entries
     Attendance,
+    /// your attendance report for a date range
+    Report,
 }
 
 /// Exit code 0 on success; otherwise the message on stderr and 1.
@@ -112,7 +115,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             client_id,
             grant_code,
         } => return auth(&region, &client_id, &grant_code).await,
-        Cmd::Raw { what, date, config } => return raw(what, date, &config).await,
+        Cmd::Raw {
+            what,
+            dates,
+            config,
+        } => return raw(what, &dates, &config).await,
         Cmd::Start => Request::Start,
         Cmd::Stop => Request::Stop,
         Cmd::Presence { code } => Request::Presence { code },
@@ -272,22 +279,37 @@ async fn auth(region: &str, client_id: &str, grant_code: &str) -> anyhow::Result
     Ok(())
 }
 
-async fn raw(what: RawWhat, date: Option<NaiveDate>, config: &Path) -> anyhow::Result<()> {
+async fn raw(what: RawWhat, dates: &[NaiveDate], config: &Path) -> anyhow::Result<()> {
+    match (what, dates) {
+        (RawWhat::Report, [_, _])
+        | (RawWhat::Me | RawWhat::Status | RawWhat::Statuses | RawWhat::Attendance, []) => {}
+        (RawWhat::Report, _) => {
+            bail!("`report` takes the first and the last day: raw report 2026-11-23 2026-11-28")
+        }
+        _ => bail!("only `report` takes dates"),
+    }
     let cfg = Config::load(config)?;
     let creds = Credentials::load(&cfg.credentials_file)?;
-    let ep = match what {
-        RawWhat::Me => Endpoint::Me,
-        RawWhat::Status => Endpoint::StatusCurrent,
-        RawWhat::Statuses => Endpoint::Statuses,
-        RawWhat::Attendance => Endpoint::Attendance,
-    };
-    if date.is_some() && ep != Endpoint::Attendance {
-        bail!("a date only goes with `attendance`");
-    }
     // read calls only, and the write guard off regardless of the config
     let mut client = ZohoClient::new(Bases::for_region(&cfg.region), creds, false)
         .with_token_cache(ipc::token_cache_path());
-    let v = client.raw_get(ep, date).await?;
+    let zoho_error = |e: zoho::ZohoError| anyhow::anyhow!(error_info(&e).message);
+    let v = match what {
+        RawWhat::Me => client.raw_get(Endpoint::Me).await,
+        RawWhat::Status => client.raw_get(Endpoint::StatusCurrent).await,
+        RawWhat::Statuses => client.raw_get(Endpoint::Statuses).await,
+        RawWhat::Attendance => client.raw_get(Endpoint::Attendance).await,
+        RawWhat::Report => {
+            let email = client
+                .me()
+                .await
+                .map_err(zoho_error)?
+                .email
+                .context("`me` returned no email_id")?;
+            client.raw_report(dates[0], dates[1], &email).await
+        }
+    }
+    .map_err(zoho_error)?;
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }

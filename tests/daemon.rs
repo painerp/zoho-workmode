@@ -19,6 +19,7 @@ const ME_OUT: &str = include_str!("fixtures/me_out.json");
 const STATUS_CURRENT: &str = include_str!("fixtures/status_current.json");
 const ATTENDANCE: &str = include_str!("fixtures/attendance_day.json");
 const TOKEN: &str = include_str!("fixtures/token.json");
+const USER_REPORT: &str = include_str!("fixtures/user_report.json");
 
 fn body(s: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(s, "application/json")
@@ -112,6 +113,11 @@ async fn zoho_server() -> MockServer {
     Mock::given(method("GET"))
         .and(path("/people/api/attendance/getAttendanceEntries"))
         .respond_with(body(ATTENDANCE))
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/people/api/attendance/getUserReport"))
+        .respond_with(body(USER_REPORT))
         .mount(&s)
         .await;
     Mock::given(method("PUT"))
@@ -305,23 +311,61 @@ async fn new_day_refetches_attendance() {
     let s = zoho_server().await;
     let _me = mount_me(&s, ME_IN).await;
     let h = start(s, config(true), monday(23, 59)).await;
+    let count = |reqs: &[wiremock::Request], p: &str| {
+        reqs.iter().filter(|r| r.url.path().ends_with(p)).count()
+    };
+    let reqs = h.server.received_requests().await.unwrap();
+    assert_eq!(count(&reqs, "getAttendanceEntries"), 1);
+    // Monday has no earlier days this week
+    assert_eq!(count(&reqs, "getUserReport"), 0);
     *h.clock.lock().unwrap() = Local.with_ymd_and_hms(2026, 12, 1, 0, 1, 0).unwrap();
     h.tick(Tick::Hours).await;
     h.status().await;
-    let new_day = h
-        .server
-        .received_requests()
-        .await
-        .unwrap()
+    let reqs = h.server.received_requests().await.unwrap();
+    assert_eq!(count(&reqs, "getAttendanceEntries"), 2);
+    let report: Vec<_> = reqs
         .iter()
-        .filter(|r| {
-            r.url.path().ends_with("getAttendanceEntries")
-                && r.url
-                    .query_pairs()
-                    .any(|(k, v)| k == "date" && v == "2026-12-01")
-        })
-        .count();
-    assert_eq!(new_day, 1);
+        .filter(|r| r.url.path().ends_with("getUserReport"))
+        .collect();
+    assert_eq!(report.len(), 1);
+    let q: std::collections::HashMap<_, _> = report[0].url.query_pairs().into_owned().collect();
+    assert_eq!(
+        (q["sdate"].as_str(), q["edate"].as_str()),
+        ("2026-11-30", "2026-11-30")
+    );
+    assert_eq!(q["emailId"], "jane.doe@example.com");
+}
+
+#[tokio::test]
+async fn week_total_adds_the_report() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_OUT).await;
+    let wednesday = Local.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let h = start(s, config(true), wednesday).await;
+    let st = h.status().await;
+    // today 03:30 from the entries, earlier days 15:00 from the report
+    assert_eq!(st["hours"]["today_secs"], 12600);
+    assert_eq!(st["hours"]["week_secs"], 12600 + 15 * 3600);
+    let reqs = h.server.received_requests().await.unwrap();
+    let report = reqs
+        .iter()
+        .find(|r| r.url.path().ends_with("getUserReport"))
+        .unwrap();
+    let q: std::collections::HashMap<_, _> = report.url.query_pairs().into_owned().collect();
+    assert_eq!(
+        (q["sdate"].as_str(), q["edate"].as_str()),
+        ("2026-11-30", "2026-12-01")
+    );
+    // the same day's Hours tick reuses it
+    h.tick(Tick::Hours).await;
+    h.status().await;
+    let reqs = h.server.received_requests().await.unwrap();
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| r.url.path().ends_with("getUserReport"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

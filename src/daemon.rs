@@ -47,7 +47,7 @@ type Command = (Request, oneshot::Sender<String>);
 /// interval in Zoho People, and every changed interval emails the user's manager.
 const WRITE_GUARD_SECS: i64 = 600;
 
-const ENDPOINTS: [Endpoint; 8] = [
+const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::Me,
     Endpoint::Checkin,
     Endpoint::Checkout,
@@ -55,6 +55,7 @@ const ENDPOINTS: [Endpoint; 8] = [
     Endpoint::Statuses,
     Endpoint::StatusSet,
     Endpoint::Attendance,
+    Endpoint::Report,
     Endpoint::Token,
 ];
 
@@ -192,6 +193,8 @@ struct Daemon {
     /// direction and time of the last check-in/out that may have reached Zoho, until `me` confirms it
     last_write: Option<(bool, i64)>,
     last_auth_reset: Option<i64>,
+    /// from `me`, for People's user report
+    email: Option<String>,
 }
 
 impl Daemon {
@@ -237,6 +240,7 @@ impl Daemon {
             attendance_due: false,
             last_write: None,
             last_auth_reset: None,
+            email: None,
         }
     }
 
@@ -277,6 +281,9 @@ impl Daemon {
         self.state.checkin_since = me.checkin_since;
         self.state.checkin_text = me.checkin_text;
         self.state.checkin_allowed = me.checkin_allowed;
+        if me.email.is_some() {
+            self.email = me.email;
+        }
         self.me_seen = true;
         if self
             .last_write
@@ -321,7 +328,7 @@ impl Daemon {
         self.poll_presence().await;
     }
 
-    /// Today, plus this week's earlier days once per day.
+    /// Today, plus this week's earlier days from one report, once per day.
     async fn attendance(&mut self) {
         if self
             .zoho
@@ -331,26 +338,40 @@ impl Daemon {
             return;
         }
         let today = (self.clock)().date_naive();
-        match self.zoho.attendance_day(today).await {
+        match self.zoho.attendance_today().await {
             Ok(day) => {
                 self.today = Some((today, day));
                 self.ok("attendance");
             }
             Err(e) => return self.fail("attendance", &e),
         }
+        let monday = week_start(today);
         if self.past_week.is_some_and(|(d, _)| d == today) {
             return;
         }
-        let mut sum = 0;
-        let mut day = week_start(today);
-        while day < today {
-            match self.zoho.attendance_day(day).await {
-                Ok(a) => sum += a.completed_secs,
-                Err(e) => return self.fail("attendance", &e),
-            }
-            day = day.succ_opt().expect("a date before today has a successor");
+        if monday == today {
+            self.past_week = Some((today, 0));
+            return;
         }
-        self.past_week = Some((today, sum));
+        // the report needs your email, known once `me` has answered; the Hours tick retries until then
+        let Some(email) = self.email.clone() else {
+            return;
+        };
+        if self
+            .zoho
+            .locked_until(Endpoint::Report, self.ts())
+            .is_some()
+        {
+            return;
+        }
+        let yesterday = today.pred_opt().expect("today is after Monday");
+        match self.zoho.report_secs(monday, yesterday, &email).await {
+            Ok(secs) => {
+                self.past_week = Some((today, secs));
+                self.ok("report");
+            }
+            Err(e) => self.fail("report", &e),
+        }
     }
 
     fn recompute(&mut self) {
