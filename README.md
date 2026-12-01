@@ -11,11 +11,14 @@ workmode status [--json]               # current state
 workmode start | stop                  # check in + open the work browser / check out + close it
 workmode presence <code>               # available, busy, away, dnd, invisible
 workmode browser open|focus|close
+workmode browser open-url <url>        # a new tab in the work browser (starts it if needed)
+workmode mail-settings --count on|off --notify on|off
 workmode refresh                       # poll Zoho now
 workmode watch                         # state as JSON lines, now and on every change
 workmode auth --region eu --client-id ID <grant-code>
 workmode raw <me|status|statuses|attendance> --config <path>
 workmode raw report <YYYY-MM-DD> <YYYY-MM-DD> --config <path>
+workmode raw mail --config <path>      # mailflow's unread-counts and unread INBOX list
 ```
 
 Commands exit 0 on success and 1 with the message on stderr otherwise. `raw` prints the raw JSON of one read
@@ -67,7 +70,22 @@ busy = "Bei der Arbeit"
 away = "Abwesend"
 dnd = "Nicht stören"
 invisible = "Unsichtbar"
+
+[mail]                            # optional; absent = no mail. All four keys required.
+url = "https://mailflow.example.com"
+token_file = "/run/agenix/workmode-mailflow-token"   # a mailflow API token, scope `read`
+count = true                      # default for "Mail count in the bar"
+notify = true                     # default for "Mail notifications"
 ```
+
+**Mail** comes from [mailflow](https://github.com/maathimself/mailflow) with a read-only API token: the daemon only
+sends `GET /api/mail/unread-counts` (the unread `total` of All Inboxes) and, when notifications are on and that total
+rose, `GET /api/mail/messages?folder=INBOX&unreadOnly=true&limit=20`. It polls every 60 s while `count || notify`, and
+not at all while both are off. The first poll after a start, or after notifications get turned on, only records
+what is there; afterwards every mail id not seen before is announced once: one new mail as sender / subject,
+several in one poll as "N new mails" with the first senders. Clicking such a notification opens mailflow in the
+work browser. `mail-settings` (the plugin's settings) applies at once and lasts until the daemon restarts; until a
+client sends it, `count`/`notify` from the config apply. An unreadable `token_file` shows as a mail `auth` error.
 
 `presence <code>` sets the saved Cliq status whose text is `presence_messages[code]` (saved statuses carry no
 code); if there is none, it creates it once. Only the five codes are allowed as keys; missing ones keep their
@@ -95,7 +113,9 @@ that saves the session), falling back to SIGTERM.
 `$XDG_RUNTIME_DIR/workmode.sock`, mode 0600, one JSON object per line.
 
 Requests: `{"cmd":"status"}`, `{"cmd":"start"}`, `{"cmd":"stop"}`, `{"cmd":"presence","code":"busy"}`,
-`{"cmd":"browser","action":"open"|"focus"|"close"}`, `{"cmd":"refresh"}`, `{"cmd":"watch"}`.
+`{"cmd":"browser","action":"open"|"focus"|"close"}`, `{"cmd":"browser","action":"open_url","url":"https://…"}`
+(`url` only for `open_url`, http(s) only), `{"cmd":"mail_settings","count":bool,"notify":bool}` (ignored without
+`[mail]`), `{"cmd":"refresh"}`, `{"cmd":"watch"}`.
 
 Replies: `{"ok":true,"state":<State>}` or `{"ok":false,"error":"<message>"}`. `start`, `stop` and `presence`
 reply right after the write and the browser action; the follow-up refresh arrives via `watch`. `watch` replies
@@ -108,13 +128,17 @@ State:
 {"daemon_running":true,"checked_in":true,"checkin_since":1764486720,"checkin_text":"Remote In",
  "checkin_allowed":true,"attendance_writes":true,"last_checkout":null,"presence":{"code":"available","message":"Available"},
  "hours":{"today_secs":20520,"week_secs":83520,"daily_target_secs":28800,"weekly_target_secs":144000,"workday":true},
- "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null}
+ "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null,
+ "mail":{"enabled":true,"count":true,"notify":true,"url":"https://mailflow.example.com","unread":5,
+         "last_check":1764507230,"error":null}}
 ```
 
 `presence` and `last_sync` may be `null` before the first successful poll. Times are epoch seconds;
 `last_checkout` is today's last check-out. `daily_target_secs` is `0` on non-workdays. While checked in,
 `today_secs` and `week_secs` include the running session (counted from local midnight at most). `error` is
 `{"kind":K,"message":M}` with K one of `auth`, `rate_limited`, `checkin_not_allowed`, `network`, `api`.
+`mail` is `null` without a `[mail]` table; `enabled` = `count || notify`; `unread` and `last_check` are `null`
+until the first successful poll; `mail.error` has the same shape and kinds (Zoho's `error` stays separate).
 
 Notifications come from the daemon only, with the app name `Work mode`.
 
