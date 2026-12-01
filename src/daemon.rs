@@ -3,6 +3,7 @@ use crate::hours::{hours, week_start};
 use crate::ipc::Request;
 use crate::state::{
     ErrorInfo, ErrorLatch, Expected, Notice, State, error_info, error_notice, notices,
+    with_configured_code,
 };
 use crate::zoho::{AttendanceDay, Endpoint, MeInfo, PRESENCE_CODES, ZohoClient, ZohoError};
 use anyhow::{Context, anyhow, bail};
@@ -316,7 +317,7 @@ impl Daemon {
         }
         match self.zoho.presence().await {
             Ok(p) => {
-                self.state.presence = Some(p);
+                self.state.presence = Some(with_configured_code(p, &self.cfg.presence_messages));
                 self.ok("presence");
             }
             Err(e) => self.fail("presence", &e),

@@ -71,7 +71,9 @@ invisible = "Unsichtbar"
 
 `presence <code>` sets the saved Cliq status whose text is `presence_messages[code]` (saved statuses carry no
 code); if there is none, it creates it once. Only the five codes are allowed as keys; missing ones keep their
-default.
+default. The other way round, the state's `presence.code` is the code whose text matches Zoho's current status
+text, because Zoho's own `code` is unreliable for saved statuses (the green "Verfügbar" comes as `busy`); an
+unconfigured text keeps Zoho's code. `presence.message` is Zoho's text as sent.
 
 The daemon polls check-in state and presence every `poll_interval`, attendance every 15 minutes, after every
 check-in/out and on startup, and once right after every command. Today's hours come from People's attendance

@@ -3,7 +3,7 @@ pub use crate::zoho::Presence;
 use crate::zoho::{ZohoError, presence_label};
 use chrono::{Local, TimeZone};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct State {
@@ -96,6 +96,18 @@ fn hm(t: i64) -> String {
         .timestamp_opt(t, 0)
         .single()
         .map_or("later".into(), |t| t.format("%H:%M").to_string())
+}
+
+/// Zoho's `code` is unreliable for saved statuses (the green "Verfügbar" comes as "busy"): the configured text
+/// decides, Zoho's code counts only for a text that isn't configured.
+pub fn with_configured_code(p: Presence, messages: &BTreeMap<String, String>) -> Presence {
+    match messages.iter().find(|(_, m)| m.trim() == p.message.trim()) {
+        Some((code, _)) => Presence {
+            code: code.clone(),
+            ..p
+        },
+        None => p,
+    }
 }
 
 pub fn error_info(e: &ZohoError) -> ErrorInfo {
@@ -370,6 +382,65 @@ mod tests {
         assert_eq!(
             (e.kind.as_str(), e.message.as_str()),
             ("rate_limited", "Zoho blocks token refreshes until 09:40")
+        );
+    }
+
+    fn zoho(code: &str, message: &str) -> Presence {
+        Presence {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn presence_code_comes_from_the_configured_text() {
+        // what statuses/current really returns for the green "Verfügbar"
+        let p = with_configured_code(
+            zoho("busy", "Verfügbar"),
+            &crate::config::default_presence_messages(),
+        );
+        assert_eq!(p, zoho("available", "Verfügbar"));
+        let p = with_configured_code(
+            zoho("busy", "  Verfügbar "),
+            &crate::config::default_presence_messages(),
+        );
+        assert_eq!(p.code, "available");
+    }
+
+    #[test]
+    fn unknown_presence_text_keeps_zohos_code() {
+        let p = with_configured_code(
+            zoho("away", "Mittagspause"),
+            &crate::config::default_presence_messages(),
+        );
+        assert_eq!(p, zoho("away", "Mittagspause"));
+        // exact match only
+        assert_eq!(
+            with_configured_code(
+                zoho("busy", "verfügbar"),
+                &crate::config::default_presence_messages()
+            )
+            .code,
+            "busy"
+        );
+    }
+
+    #[test]
+    fn presence_code_from_a_partly_custom_map() {
+        let mut messages = crate::config::default_presence_messages();
+        messages.insert("busy".into(), "Beschäftigt".into());
+        assert_eq!(
+            with_configured_code(zoho("dnd", "Beschäftigt"), &messages).code,
+            "busy"
+        );
+        assert_eq!(
+            with_configured_code(zoho("away", "Verfügbar"), &messages).code,
+            "available"
+        );
+        // the replaced default text no longer maps
+        assert_eq!(
+            with_configured_code(zoho("away", "Bei der Arbeit"), &messages).code,
+            "away"
         );
     }
 }

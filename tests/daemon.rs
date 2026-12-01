@@ -678,3 +678,23 @@ async fn cliq_session_runs_without_entries() {
     .await;
     assert_eq!(h.status().await["hours"]["today_secs"], 600);
 }
+
+#[tokio::test]
+async fn presence_change_is_judged_by_the_configured_text() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    assert_eq!(h.status().await["presence"]["code"], "busy");
+    // Zoho keeps the code "busy" for the saved "Verfügbar", which Cliq shows as available
+    Mock::given(method("GET"))
+        .and(path("/api/v2/statuses/current"))
+        .respond_with(body(r#"{"data":{"code":"busy","id":"100000000000032","message":"Verfügbar"},"type":"status_message"}"#))
+        .with_priority(1)
+        .mount(&h.server)
+        .await;
+    h.tick(Tick::Poll).await;
+    let st = h.status().await;
+    assert_eq!(st["presence"]["code"], "available");
+    assert_eq!(st["presence"]["message"], "Verfügbar");
+    assert_eq!(h.notice_titles(), vec!["Status changed elsewhere"]);
+}
