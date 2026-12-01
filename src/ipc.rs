@@ -16,13 +16,21 @@ pub enum Request {
     Watch,
 }
 
-/// `$XDG_RUNTIME_DIR/workmode.sock`
-pub fn socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         // SAFETY: getuid(2) cannot fail
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
-    dir.join("workmode.sock")
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
+}
+
+/// `$XDG_RUNTIME_DIR/workmode.sock`
+pub fn socket_path() -> PathBuf {
+    runtime_dir().join("workmode.sock")
+}
+
+/// `$XDG_RUNTIME_DIR/workmode/token.json`, the access token shared by the daemon and `raw`
+pub fn token_cache_path() -> PathBuf {
+    runtime_dir().join("workmode/token.json")
 }
 
 /// One request, one reply line.

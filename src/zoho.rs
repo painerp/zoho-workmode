@@ -5,6 +5,10 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub const PRESENCE_CODES: [&str; 5] = ["available", "busy", "away", "dnd", "invisible"];
@@ -36,12 +40,14 @@ pub enum Endpoint {
     Statuses,
     StatusSet,
     Attendance,
+    /// the OAuth token endpoint
+    Token,
 }
 
 impl Endpoint {
     fn lock_secs(self) -> i64 {
         match self {
-            Endpoint::Checkin | Endpoint::Checkout | Endpoint::Attendance => 600,
+            Endpoint::Checkin | Endpoint::Checkout | Endpoint::Attendance | Endpoint::Token => 600,
             _ => 300,
         }
     }
@@ -53,6 +59,8 @@ pub enum ZohoError {
     Auth(String),
     #[error("rate limited until {until}")]
     RateLimited { until: i64 },
+    #[error("Zoho blocks token refreshes until {until}")]
+    TokenRateLimited { until: i64 },
     #[error("{0}")]
     Network(String),
     #[error("{0}")]
@@ -101,6 +109,7 @@ pub struct ZohoClient {
     auth_pause: Option<(i64, String)>,
     last_forced_refresh: Option<i64>,
     locks: HashMap<Endpoint, i64>,
+    token_cache: Option<PathBuf>,
 }
 
 fn unix_now() -> i64 {
@@ -255,6 +264,13 @@ async fn token_request(
         .map_err(network)?;
     let status = resp.status();
     let text = resp.text().await.map_err(network)?;
+    // HTTP 400 "Access Denied You have made too many requests continuously. Please try again after some time."
+    let lower = text.to_lowercase();
+    if lower.contains("too many requests") || lower.contains("access denied") {
+        return Err(ZohoError::TokenRateLimited {
+            until: unix_now() + Endpoint::Token.lock_secs(),
+        });
+    }
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if !status.is_success() || v.get("error").is_some() || !v.is_object() {
         // only Zoho's error code and description: the body of a failed token call carries no secrets, the request does
@@ -312,6 +328,7 @@ impl ZohoClient {
             auth_pause: None,
             last_forced_refresh: None,
             locks: HashMap::new(),
+            token_cache: None,
         }
     }
 
@@ -323,13 +340,71 @@ impl ZohoClient {
         self.locks.get(&ep).copied().filter(|&until| until > now)
     }
 
+    /// Shares the access token with other workmode processes (daemon restarts, `raw`) through `path`, because Zoho
+    /// allows only a few token refreshes per 10 minutes.
+    pub fn with_token_cache(mut self, path: PathBuf) -> Self {
+        self.token_cache = Some(path);
+        self
+    }
+
+    /// Ties a cached token to the credentials that fetched it, without storing them.
+    fn cache_key(&self) -> String {
+        let mut h = DefaultHasher::new();
+        (&self.creds.client_id, &self.creds.refresh_token).hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+
+    fn read_cache(&self) -> Option<(String, i64)> {
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(self.token_cache.as_ref()?).ok()?)
+                .ok()?;
+        (v.get("key")?.as_str()? == self.cache_key()).then_some(())?;
+        Some((
+            v.get("access_token")?.as_str()?.to_string(),
+            as_i64(v.get("expires"))?,
+        ))
+    }
+
+    fn write_cache(&self, token: &str, expires: i64) -> std::io::Result<()> {
+        let Some(path) = &self.token_cache else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(
+            json!({"access_token": token, "expires": expires, "key": self.cache_key()})
+                .to_string()
+                .as_bytes(),
+        )?;
+        std::fs::rename(&tmp, path)
+    }
+
     async fn token(&mut self, force: bool) -> Result<String, ZohoError> {
         let now = unix_now();
-        if let Some((t, expires)) = &self.token
-            && !force
-            && expires - 300 > now
-        {
-            return Ok(t.clone());
+        let fresh =
+            |t: &Option<(String, i64)>| t.as_ref().is_some_and(|(_, expires)| expires - 300 > now);
+        if !force {
+            if !fresh(&self.token) {
+                self.token = self.read_cache();
+            }
+            if fresh(&self.token) {
+                return Ok(self.token.as_ref().expect("fresh token").0.clone());
+            }
+        }
+        if let Some(until) = self.locked_until(Endpoint::Token, now) {
+            return Err(ZohoError::TokenRateLimited { until });
         }
         if let Some((until, msg)) = &self.auth_pause
             && *until > now
@@ -350,7 +425,14 @@ impl ZohoClient {
                 };
                 let expires = now + as_i64(v.get("expires_in")).unwrap_or(3600);
                 self.token = Some((t.to_string(), expires));
+                if let Err(e) = self.write_cache(t, expires) {
+                    eprintln!("token cache: {e}");
+                }
                 Ok(t.to_string())
+            }
+            Err(ZohoError::TokenRateLimited { until }) => {
+                self.locks.insert(Endpoint::Token, until);
+                Err(ZohoError::TokenRateLimited { until })
             }
             Err(ZohoError::Auth(msg)) => {
                 self.token = None;
@@ -986,5 +1068,99 @@ mod tests {
         // a 401 on one endpoint does not take the others down
         assert!(c.me().await.is_ok());
         assert_eq!(hits(&s, "/oauth/v2/token").await, 2);
+    }
+
+    #[tokio::test]
+    async fn token_cache_reused_across_clients() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(body(ME_IN))
+            .mount(&s)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("workmode/token.json");
+        client(&s, true)
+            .with_token_cache(cache.clone())
+            .me()
+            .await
+            .unwrap();
+        // a daemon restart or a `raw` call: a new client reuses the token
+        client(&s, true)
+            .with_token_cache(cache.clone())
+            .me()
+            .await
+            .unwrap();
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 1);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&cache), 0o600);
+        assert_eq!(mode(cache.parent().unwrap()), 0o700);
+        assert!(
+            !std::fs::read_to_string(&cache).unwrap().contains("rtoken"),
+            "refresh token in the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_cache_ignored_for_other_credentials() {
+        let s = server_with_token().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(body(ME_IN))
+            .mount(&s)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("token.json");
+        client(&s, true)
+            .with_token_cache(cache.clone())
+            .me()
+            .await
+            .unwrap();
+        let u = s.uri();
+        let other = Credentials {
+            refresh_token: "another".into(),
+            ..creds()
+        };
+        let mut c = ZohoClient::new(
+            Bases {
+                accounts: u.clone(),
+                cliq: u.clone(),
+                people: u,
+            },
+            other,
+            true,
+        )
+        .with_token_cache(cache);
+        c.me().await.unwrap();
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 2);
+    }
+
+    #[tokio::test]
+    async fn too_many_token_requests_is_a_rate_limit() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/v2/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                "Access Denied You have made too many requests continuously. Please try again after some time.",
+            ))
+            .mount(&s)
+            .await;
+        let mut c = client(&s, true);
+        let before = unix_now();
+        let r = c.me().await;
+        let Err(ZohoError::TokenRateLimited { until }) = r else {
+            panic!("expected TokenRateLimited, got {r:?}")
+        };
+        assert!(
+            (before + 600..=unix_now() + 600).contains(&until),
+            "{until}"
+        );
+        assert_eq!(c.locked_until(Endpoint::Token, unix_now()), Some(until));
+        assert!(matches!(
+            c.me().await,
+            Err(ZohoError::TokenRateLimited { .. })
+        ));
+        assert_eq!(hits(&s, "/oauth/v2/token").await, 1);
     }
 }

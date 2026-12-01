@@ -47,7 +47,7 @@ type Command = (Request, oneshot::Sender<String>);
 /// interval in Zoho People, and every changed interval emails the user's manager.
 const WRITE_GUARD_SECS: i64 = 600;
 
-const ENDPOINTS: [Endpoint; 7] = [
+const ENDPOINTS: [Endpoint; 8] = [
     Endpoint::Me,
     Endpoint::Checkin,
     Endpoint::Checkout,
@@ -55,6 +55,7 @@ const ENDPOINTS: [Endpoint; 7] = [
     Endpoint::Statuses,
     Endpoint::StatusSet,
     Endpoint::Attendance,
+    Endpoint::Token,
 ];
 
 pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()> {

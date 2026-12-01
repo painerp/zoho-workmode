@@ -457,7 +457,7 @@ async fn refresh_does_not_hammer_a_failing_login() {
     let s = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth/v2/token"))
-        .respond_with(body(r#"{"error":"Access Denied"}"#))
+        .respond_with(body(r#"{"error":"invalid_client"}"#))
         .mount(&s)
         .await;
     let h = start(s, config(true), monday(10, 0)).await;

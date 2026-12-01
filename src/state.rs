@@ -94,16 +94,24 @@ pub fn notices(
     out
 }
 
+fn hm(t: i64) -> String {
+    Local
+        .timestamp_opt(t, 0)
+        .single()
+        .map_or("later".into(), |t| t.format("%H:%M").to_string())
+}
+
 pub fn error_info(e: &ZohoError) -> ErrorInfo {
     let (kind, message) = match e {
         ZohoError::Auth(m) => ("auth", m.clone()),
-        ZohoError::RateLimited { until } => {
-            let at = Local
-                .timestamp_opt(*until, 0)
-                .single()
-                .map_or("later".into(), |t| t.format("%H:%M").to_string());
-            ("rate_limited", format!("Zoho blocks requests until {at}"))
-        }
+        ZohoError::RateLimited { until } => (
+            "rate_limited",
+            format!("Zoho blocks requests until {}", hm(*until)),
+        ),
+        ZohoError::TokenRateLimited { until } => (
+            "rate_limited",
+            format!("Zoho blocks token refreshes until {}", hm(*until)),
+        ),
         ZohoError::Network(m) => ("network", m.clone()),
         ZohoError::Api(m) => ("api", m.clone()),
     };
@@ -347,5 +355,18 @@ mod tests {
            "hours":{"today_secs":20520,"week_secs":83520,"daily_target_secs":28800,"weekly_target_secs":144000,"workday":true},
            "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null});
         assert_eq!(serde_json::to_value(sample()).unwrap(), want);
+    }
+
+    #[test]
+    fn token_rate_limit_message() {
+        let until = Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 40, 0)
+            .unwrap()
+            .timestamp();
+        let e = error_info(&ZohoError::TokenRateLimited { until });
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            ("rate_limited", "Zoho blocks token refreshes until 09:40")
+        );
     }
 }

@@ -285,7 +285,8 @@ async fn raw(what: RawWhat, date: Option<NaiveDate>, config: &Path) -> anyhow::R
         bail!("a date only goes with `attendance`");
     }
     // read calls only, and the write guard off regardless of the config
-    let mut client = ZohoClient::new(Bases::for_region(&cfg.region), creds, false);
+    let mut client = ZohoClient::new(Bases::for_region(&cfg.region), creds, false)
+        .with_token_cache(ipc::token_cache_path());
     let v = client.raw_get(ep, date).await?;
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
@@ -341,7 +342,8 @@ fn every(tx: &mpsc::Sender<Tick>, secs: u64, tick: Tick) {
 async fn run_daemon(config: &Path) -> anyhow::Result<()> {
     let cfg = Config::load(config)?;
     let creds = Credentials::load(&cfg.credentials_file)?;
-    let zoho = ZohoClient::new(Bases::for_region(&cfg.region), creds, cfg.attendance_writes);
+    let zoho = ZohoClient::new(Bases::for_region(&cfg.region), creds, cfg.attendance_writes)
+        .with_token_cache(ipc::token_cache_path());
     let (tx, ticks) = mpsc::channel(8);
     every(&tx, cfg.poll_interval, Tick::Poll);
     every(&tx, 60, Tick::Hours);
