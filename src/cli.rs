@@ -62,6 +62,9 @@ enum Cmd {
         client_id: String,
         grant_code: String,
     },
+    /// Send one test notification the way the daemon does (no Zoho call)
+    #[command(hide = true)]
+    NotifyTest,
     /// Print the raw Zoho JSON of one read call, bypassing the daemon
     Raw {
         what: RawWhat,
@@ -115,6 +118,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             client_id,
             grant_code,
         } => return auth(&region, &client_id, &grant_code).await,
+        Cmd::NotifyTest => {
+            let n = Notice {
+                title: "Work mode: test".into(),
+                body: "Notifications work".into(),
+            };
+            let id = tokio::task::spawn_blocking(move || send_notice(&n)).await??;
+            println!("sent, notification id {id}");
+            return Ok(());
+        }
         Cmd::Raw {
             what,
             dates,
@@ -331,15 +343,20 @@ impl BrowserOps for WorkBrowser {
     }
 }
 
+/// Blocks on the D-Bus call; returns the server's notification id.
+fn send_notice(n: &Notice) -> Result<u32, notify_rust::error::Error> {
+    let handle = notify_rust::Notification::new()
+        .appname("Work mode")
+        .summary(&n.title)
+        .body(&n.body)
+        .show()?;
+    Ok(handle.id())
+}
+
 fn notify(n: Notice) {
     // the D-Bus call blocks; keep it off the daemon loop
     std::thread::spawn(move || {
-        if let Err(e) = notify_rust::Notification::new()
-            .appname("Work mode")
-            .summary(&n.title)
-            .body(&n.body)
-            .show()
-        {
+        if let Err(e) = send_notice(&n) {
             eprintln!("notification: {e}");
         }
     });
@@ -385,6 +402,18 @@ mod tests {
     use super::*;
     use crate::state::{Hours, Presence, State};
     use chrono::TimeZone;
+
+    #[test]
+    fn notification_server_is_reachable() {
+        // the Nix sandbox and CI have no session bus
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            eprintln!("skipped: no session bus");
+            return;
+        }
+        // asks the server for its name, so the test shows no notification
+        let info = notify_rust::get_server_information();
+        assert!(info.is_ok(), "{:?}", info.err().map(|e| e.to_string()));
+    }
 
     #[tokio::test]
     async fn watch_prints_daemon_down() {
