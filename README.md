@@ -14,11 +14,13 @@ workmode browser open|focus|close
 workmode refresh                       # poll Zoho now
 workmode watch                         # state as JSON lines, now and on every change
 workmode auth --region eu --client-id ID <grant-code>
-workmode raw <me|status|statuses|attendance [YYYY-MM-DD]> --config <path>
+workmode raw <me|status|statuses|attendance> --config <path>
+workmode raw report <YYYY-MM-DD> <YYYY-MM-DD> --config <path>
 ```
 
 Commands exit 0 on success and 1 with the message on stderr otherwise. `raw` prints the raw JSON of one read
-call without the daemon, for checking response shapes; it never writes.
+call without the daemon, for checking response shapes; it never writes. `raw attendance` is today's entries,
+`raw report` your attendance report for a date range (it asks `me` for your email first).
 
 **Attendance writes are off by default** (`attendance_writes = false`): `start`/`stop` then only open/close the
 browser and the daemon refuses to check in or out. Every changed time interval in Zoho People emails your
@@ -58,11 +60,28 @@ profile_dir = "/home/u/.librewolf/workmode"
 browser = "librewolf"             # default "librewolf"
 credentials_file = "/run/agenix/workmode-credentials"
 attendance_writes = false         # default false
+
+[presence_messages]               # optional; the text of each Cliq status, defaults below
+available = "Verfügbar"
+busy = "Bei der Arbeit"
+away = "Abwesend"
+dnd = "Nicht stören"
+invisible = "Unsichtbar"
 ```
 
+`presence <code>` sets the saved Cliq status whose text is `presence_messages[code]` (saved statuses carry no
+code); if there is none, it creates it once. Only the five codes are allowed as keys; missing ones keep their
+default.
+
 The daemon polls check-in state and presence every `poll_interval`, attendance every 15 minutes, after every
-check-in/out and on startup, and once right after every command. After an HTTP 429 or a Zoho limit error the
-endpoint is not called again until its lock ends (5 min, 10 min for check-in/out and attendance).
+check-in/out and on startup, and once right after every command. Today's hours come from People's attendance
+entries (no date, your own data), the week's earlier days from one attendance report per day. After an HTTP 429
+or People's "threshold limit exceeded" (code 7209) the endpoint is not called again until its lock ends (5 min;
+10 min for check-in/out and today's entries).
+
+The access token is cached in `$XDG_RUNTIME_DIR/workmode/token.json` (0600) and shared by the daemon and `raw`,
+because Zoho allows only a few token refreshes in a row: when it answers "too many requests", the daemon stops
+asking for 10 minutes and shows `rate_limited` ("Zoho blocks token refreshes until HH:MM").
 
 The work browser runs as its own transient systemd unit (`systemd-run --user`) with the app id
 `workmode-browser`, so it survives daemon restarts and can be found in `hyprctl clients`. Its `user.js` keeps
