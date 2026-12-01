@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::hours::{hours, week_start};
 use crate::ipc::Request;
-use crate::mail::{MailClient, MailItem};
+use crate::mail::{LIST_LIMIT, MailClient};
 use crate::state::{
     ErrorInfo, ErrorLatch, Expected, MailState, Notice, State, error_info, error_notice,
     mail_error_info, mail_error_notice, mail_notices, notices, with_configured_code,
@@ -215,6 +215,8 @@ struct Daemon {
     mail_last_total: Option<u32>,
     /// every listed id, oldest first: a mail never notifies twice, also after read → unread
     mail_seen: VecDeque<String>,
+    /// oldest date of the previous list when it was full (`LIST_LIMIT` items), else `None`
+    mail_floor: Option<i64>,
     /// mail errors have their own latch: a Zoho outage must not hide an expired mailflow token, nor the reverse
     mail_latch: ErrorLatch,
 }
@@ -276,6 +278,7 @@ impl Daemon {
             mail_baseline: true,
             mail_last_total: None,
             mail_seen: VecDeque::new(),
+            mail_floor: None,
             mail_latch: ErrorLatch::default(),
         }
     }
@@ -315,7 +318,8 @@ impl Daemon {
             m.unread = Some(total);
             m.last_check = Some(now);
         }
-        if notify && (self.mail_baseline || rise > 0) {
+        // the list on every poll: the total can stay the same while one mail is read and another arrives
+        if notify {
             let list = match &self.mail {
                 Some(c) => c.unread_list().await,
                 None => return,
@@ -324,14 +328,26 @@ impl Daemon {
                 Ok(items) => items,
                 Err(e) => return self.mail_fail(&e),
             };
-            let new: Vec<MailItem> = items
-                .into_iter()
-                .filter(|i| !self.mail_seen.contains(&i.id))
-                .collect();
-            for i in &new {
+            // Unread mail older than the oldest item of a full previous list was there all along (backlog sliding
+            // into the window as newer mail gets read), not new. Cost: a delivery delayed so much that its Date is
+            // older than that floor is never announced.
+            let floor = self.mail_floor;
+            self.mail_floor = if items.len() >= LIST_LIMIT {
+                items.iter().filter_map(|i| i.date).min()
+            } else {
+                None
+            };
+            let mut new = vec![];
+            for i in items {
+                if self.mail_seen.contains(&i.id) {
+                    continue;
+                }
                 self.mail_seen.push_back(i.id.clone());
                 if self.mail_seen.len() > MAIL_SEEN_MAX {
                     self.mail_seen.pop_front();
+                }
+                if floor.is_none_or(|f| i.date.is_none_or(|d| d >= f)) {
+                    new.push(i);
                 }
             }
             if !self.mail_baseline {

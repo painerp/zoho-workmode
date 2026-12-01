@@ -9,7 +9,12 @@ pub struct MailItem {
     /// `from_name`, or `from_email` when the name is empty
     pub sender: String,
     pub subject: String,
+    /// `date`, epoch s
+    pub date: Option<i64>,
 }
+
+/// How many unread mails one list call returns (the newest first).
+pub const LIST_LIMIT: usize = 20;
 
 pub struct MailClient {
     http: reqwest::Client,
@@ -71,9 +76,14 @@ impl MailClient {
 
     /// `GET /api/mail/messages`: the newest 20 unread in All Inboxes (no `accountId`)
     pub async fn raw_list(&self) -> Result<Value, ZohoError> {
+        let limit = LIST_LIMIT.to_string();
         self.get(
             "/api/mail/messages",
-            &[("folder", "INBOX"), ("unreadOnly", "true"), ("limit", "20")],
+            &[
+                ("folder", "INBOX"),
+                ("unreadOnly", "true"),
+                ("limit", &limit),
+            ],
         )
         .await
     }
@@ -115,6 +125,9 @@ impl MailClient {
                         name
                     },
                     subject: text(m, "subject"),
+                    date: chrono::DateTime::parse_from_rfc3339(&text(m, "date"))
+                        .ok()
+                        .map(|d| d.timestamp()),
                 })
             })
             .collect())

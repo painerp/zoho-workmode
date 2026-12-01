@@ -528,6 +528,7 @@ mod tests {
             id: id.into(),
             sender: sender.into(),
             subject: subject.into(),
+            date: None,
         }
     }
     const URL: &str = "https://mail.example.com";

@@ -79,10 +79,12 @@ notify = true                     # default for "Mail notifications"
 ```
 
 **Mail** comes from [mailflow](https://github.com/maathimself/mailflow) with a read-only API token: the daemon only
-sends `GET /api/mail/unread-counts` (the unread `total` of All Inboxes) and, when notifications are on and that total
-rose, `GET /api/mail/messages?folder=INBOX&unreadOnly=true&limit=20`. It polls every 60 s while `count || notify`, and
+sends `GET /api/mail/unread-counts` (the unread `total` of All Inboxes) and, while notifications are on,
+`GET /api/mail/messages?folder=INBOX&unreadOnly=true&limit=20`. It polls every 60 s while `count || notify`, and
 not at all while both are off. The first poll after a start, or after notifications get turned on, only records
-what is there; afterwards every mail id not seen before is announced once: one new mail as sender / subject,
+what is there; afterwards every mail id not seen before is announced once, except unread mail older than the oldest item of a
+full previous list (older backlog sliding into the 20-item window as newer mail gets read; so a delivery delayed
+past that point is never announced): one new mail as sender / subject,
 several in one poll as "N new mails" with the first senders. Clicking such a notification opens mailflow in the
 work browser. `mail-settings` (the plugin's settings) applies at once and lasts until the daemon restarts; until a
 client sends it, `count`/`notify` from the config apply. An unreadable `token_file` shows as a mail `auth` error.

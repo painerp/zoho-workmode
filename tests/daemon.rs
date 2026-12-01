@@ -739,6 +739,8 @@ async fn browser_open_url_calls_ops() {
 #[derive(Clone, Default)]
 struct Mailflow {
     status: Arc<Mutex<u16>>,
+    /// the list alone fails while this is not 200
+    list_status: Arc<Mutex<u16>>,
     total: Arc<Mutex<u32>>,
     list: Arc<Mutex<Vec<Value>>>,
 }
@@ -750,20 +752,40 @@ impl Mailflow {
     }
 }
 
+/// A mail that came in now (newer than every `mails()` one).
 fn mail(id: &str, from_name: &str, subject: &str) -> Value {
-    serde_json::json!({"id": id, "subject": subject, "from_name": from_name, "from_email": format!("{id}@example.com"),
-        "date": "2026-11-30T09:00:00.000Z", "folder": "INBOX"})
+    mail_at(id, from_name, subject, "2026-11-30T10:00:00.000Z")
 }
 
+fn mail_at(id: &str, from_name: &str, subject: &str, date: &str) -> Value {
+    serde_json::json!({"id": id, "subject": subject, "from_name": from_name, "from_email": format!("{id}@example.com"),
+        "date": date, "folder": "INBOX"})
+}
+
+/// `n` older mails, newest first, one minute apart from 09:00 back.
 fn mails(n: usize, prefix: &str) -> Vec<Value> {
     (0..n)
-        .map(|i| mail(&format!("{prefix}{i}"), &format!("{prefix}{i}"), "s"))
+        .map(|i| {
+            mail_at(
+                &format!("{prefix}{i}"),
+                &format!("{prefix}{i}"),
+                "s",
+                &minutes_before_nine(i),
+            )
+        })
         .collect()
+}
+
+fn minutes_before_nine(i: usize) -> String {
+    let base = chrono::Utc.with_ymd_and_hms(2026, 11, 30, 9, 0, 0).unwrap();
+    (base - chrono::Duration::minutes(i as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 async fn mount_mailflow(s: &MockServer) -> Mailflow {
     let m = Mailflow {
         status: Arc::new(Mutex::new(200)),
+        list_status: Arc::new(Mutex::new(200)),
         ..Default::default()
     };
     let (st, total) = (m.status.clone(), m.total.clone());
@@ -776,12 +798,13 @@ async fn mount_mailflow(s: &MockServer) -> Mailflow {
         })
         .mount(s)
         .await;
-    let (st, list) = (m.status.clone(), m.list.clone());
+    let (st, list_st, list) = (m.status.clone(), m.list_status.clone(), m.list.clone());
     Mock::given(method("GET"))
         .and(path("/api/mail/messages"))
         .respond_with(move |_: &wiremock::Request| {
             let l = list.lock().unwrap().clone();
-            ResponseTemplate::new(*st.lock().unwrap())
+            let status = (*st.lock().unwrap()).max(*list_st.lock().unwrap());
+            ResponseTemplate::new(status)
                 .set_body_json(serde_json::json!({"messages": l, "total": l.len()}))
         })
         .mount(s)
@@ -906,12 +929,10 @@ async fn mail_fifty_new_is_one_notice() {
 #[tokio::test]
 async fn mail_count_drop_is_silent() {
     let (h, mf) = start_mail(true, true, mails(6, "old")).await;
-    let lists = h.mail_hits("/api/mail/messages").await;
     mf.set(2, mails(2, "old"));
     h.mail_tick().await;
     assert_eq!(h.status().await["mail"]["unread"], 2);
     assert!(h.mail_notices().is_empty());
-    assert_eq!(h.mail_hits("/api/mail/messages").await, lists);
 }
 
 #[tokio::test]
@@ -1166,4 +1187,95 @@ async fn last_checkout_report_once_per_day() {
         (q["sdate"].as_str(), q["edate"].as_str()),
         ("2026-11-19", "2026-12-02")
     );
+}
+
+#[tokio::test]
+async fn mail_read_and_new_in_one_poll_is_announced() {
+    let (h, mf) = start_mail(true, true, mails(5, "old")).await;
+    // one read on the phone, one new: the total stays 5
+    let mut l = mails(5, "old");
+    l.remove(0);
+    l.insert(0, mail("n1", "Jane Doe", "Hello"));
+    mf.set(5, l);
+    h.mail_tick().await;
+    assert_eq!(
+        h.mail_notices(),
+        vec![("Jane Doe".into(), "Hello".into(), Some(h.server.uri()))]
+    );
+}
+
+#[tokio::test]
+async fn mail_list_failure_loses_nothing() {
+    let (h, mf) = start_mail(true, true, mails(5, "old")).await;
+    let mut l = mails(5, "old");
+    l.insert(0, mail("n1", "Jane Doe", "Hello"));
+    mf.set(6, l);
+    *mf.list_status.lock().unwrap() = 500;
+    h.mail_tick().await;
+    assert_eq!(h.status().await["mail"]["error"]["kind"], "api");
+    *mf.list_status.lock().unwrap() = 200;
+    h.mail_tick().await;
+    h.mail_tick().await;
+    assert_eq!(
+        h.mail_notices(),
+        vec![("Jane Doe".into(), "Hello".into(), Some(h.server.uri()))]
+    );
+    assert_eq!(h.status().await["mail"]["error"], Value::Null);
+}
+
+#[tokio::test]
+async fn mail_backlog_beyond_the_list_is_not_announced() {
+    // 30 unread; the list shows the newest 20
+    let old = mails(30, "old");
+    let (h, mf) = start_mail(true, true, old[..20].to_vec()).await;
+    mf.set(30, old[..20].to_vec());
+    h.mail_tick().await;
+    // the three newest get read and one new mail comes in: old20 and old21 slide into the window
+    let mut l = vec![mail("n1", "Jane Doe", "Hello")];
+    l.extend_from_slice(&old[3..22]);
+    mf.set(28, l);
+    h.mail_tick().await;
+    assert_eq!(
+        h.mail_notices(),
+        vec![("Jane Doe".into(), "Hello".into(), Some(h.server.uri()))]
+    );
+}
+
+/// The edge of the backlog floor (the oldest item of a full list, here old19 at 08:41): a delivery delayed so much
+/// that its Date is older than the floor is never announced. It sorts below the 20-item window when it arrives and
+/// counts as backlog when it slides in later; only the unread count shows it. A delay that stays newer than the floor
+/// is announced as usual.
+#[tokio::test]
+async fn mail_delayed_delivery_and_the_floor() {
+    let old = mails(30, "old");
+    let (h, mf) = start_mail(true, true, old[..20].to_vec()).await;
+    mf.set(30, old[..20].to_vec());
+    h.mail_tick().await;
+    // dated 08:50 (between old9 and old10), delivered now: inside the window, announced
+    let late = mail_at("late", "Jane Doe", "Delayed", &minutes_before_nine(10));
+    let mut window = old[..10].to_vec();
+    window.push(late.clone());
+    window.extend_from_slice(&old[10..19]);
+    mf.set(31, window.clone());
+    h.mail_tick().await;
+    assert_eq!(
+        h.mail_notices(),
+        vec![("Jane Doe".into(), "Delayed".into(), Some(h.server.uri()))]
+    );
+    // dated 08:00, older than the floor: not in the window now (count 32), backlog when it slides in later
+    let very_late = mail_at(
+        "very-late",
+        "Max Mustermann",
+        "Very delayed",
+        &minutes_before_nine(60),
+    );
+    mf.set(32, window.clone());
+    h.mail_tick().await;
+    let mut slid = window[15..].to_vec();
+    slid.extend_from_slice(&old[19..30]);
+    slid.push(very_late);
+    mf.set(17, slid);
+    h.mail_tick().await;
+    assert_eq!(h.status().await["mail"]["unread"], 17);
+    assert_eq!(h.mail_notices().len(), 1, "{:?}", h.mail_notices());
 }
