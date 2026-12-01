@@ -201,19 +201,33 @@ pub(crate) fn parse_me(v: &Value) -> Result<MeInfo, ZohoError> {
     })
 }
 
-/// People reports errors in the body, often with HTTP 200.
-fn body_error(v: &Value) -> Option<String> {
-    if let Some(r) = v
+/// People's error code that means "threshold limit exceeded"; any other error text mentioning a limit (e.g. a cap
+/// on remote days) is a plain error.
+const PEOPLE_RATE_LIMITED: i64 = 7209;
+
+/// People reports errors in the body, often with HTTP 200:
+/// `{"response":{"status":1,"errors":{"code":7200,"message":"API invocation failed"}}}` → `(Some(7200), "7200: …")`.
+fn people_error(v: &Value) -> Option<(Option<i64>, String)> {
+    let r = v
         .get("response")
-        .filter(|r| as_i64(r.get("status")) == Some(1))
-    {
-        return Some(truncate(
-            &r.get("errors")
-                .or(r.get("message"))
-                .unwrap_or(r)
-                .to_string(),
-        ));
-    }
+        .filter(|r| as_i64(r.get("status")) == Some(1))?;
+    let e = r
+        .get("errors")
+        .map(|e| e.as_array().and_then(|a| a.first()).unwrap_or(e));
+    let code = e.and_then(|e| as_i64(e.get("code")));
+    let msg = e
+        .and_then(|e| e.get("message"))
+        .or(r.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("error without message");
+    Some((
+        code,
+        code.map_or(msg.to_string(), |c| format!("{c}: {msg}")),
+    ))
+}
+
+/// Other error bodies that come with a 2xx status.
+fn body_error(v: &Value) -> Option<String> {
     ["errors", "error"]
         .iter()
         .find_map(|k| v.get(*k).filter(|e| !e.is_null()))
@@ -395,20 +409,23 @@ impl ZohoClient {
         } else {
             serde_json::from_str(text).ok()
         };
-        let err = match (&parsed, status.is_success()) {
-            (Some(v), true) => body_error(v),
-            (None, true) => Some(format!("unexpected non-JSON response: {}", truncate(text))),
-            (Some(v), false) => Some(format!(
+        let people = parsed.as_ref().and_then(people_error);
+        let code = people.as_ref().and_then(|(c, _)| *c);
+        let err = match (people, &parsed, status.is_success()) {
+            (Some((_, msg)), _, _) => Some(msg),
+            (None, Some(v), true) => body_error(v),
+            (None, None, true) => Some(format!("unexpected non-JSON response: {}", truncate(text))),
+            (None, Some(v), false) => Some(format!(
                 "HTTP {}: {}",
                 status.as_u16(),
                 truncate(&v.to_string())
             )),
-            (None, false) => Some(format!("HTTP {}: {}", status.as_u16(), truncate(text))),
+            (None, None, false) => Some(format!("HTTP {}: {}", status.as_u16(), truncate(text))),
         };
         let Some(msg) = err else {
             return Ok(parsed.unwrap_or(Value::Null));
         };
-        if status == StatusCode::TOO_MANY_REQUESTS || msg.to_lowercase().contains("limit") {
+        if status == StatusCode::TOO_MANY_REQUESTS || code == Some(PEOPLE_RATE_LIMITED) {
             let until = unix_now() + ep.lock_secs();
             self.locks.insert(ep, until);
             return Err(ZohoError::RateLimited { until });
@@ -823,7 +840,7 @@ mod tests {
     #[tokio::test]
     async fn attendance_body_error_is_rate_limit() {
         let s = server_with_token().await;
-        let err = r#"{"response":{"message":"Error occurred","status":1,"errors":{"code":7300,"message":"API call limit exceeded, try later"}}}"#;
+        let err = r#"{"response":{"message":"Error occurred","status":1,"errors":{"code":7209,"message":"threshold limit exceeded"}}}"#;
         Mock::given(method("GET"))
             .and(path("/people/api/attendance/getAttendanceEntries"))
             .respond_with(body(err))
@@ -840,6 +857,57 @@ mod tests {
             (before + 600..=unix_now() + 600).contains(&until),
             "{until}"
         );
+    }
+
+    async fn people_error(
+        s: &MockServer,
+        status: u16,
+        code: i64,
+        message: &str,
+    ) -> Result<AttendanceDay, ZohoError> {
+        let err = json!({"response": {"errors": {"code": code, "message": message}, "message": "Error occurred", "status": 1,
+            "uri": "/api/attendance/getAttendanceEntries"}});
+        Mock::given(method("GET"))
+            .and(path("/people/api/attendance/getAttendanceEntries"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(err))
+            .mount(s)
+            .await;
+        client(s, true)
+            .attendance_day(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap())
+            .await
+    }
+
+    #[tokio::test]
+    async fn people_error_is_api_with_code() {
+        let s = server_with_token().await;
+        let r = people_error(&s, 500, 7200, "API invocation failed").await;
+        assert_eq!(r, Err(ZohoError::Api("7200: API invocation failed".into())));
+    }
+
+    #[tokio::test]
+    async fn limit_text_is_not_a_rate_limit() {
+        // e.g. a cap on remote days must keep its own message and not lock the endpoint
+        let s = server_with_token().await;
+        let r = people_error(&s, 200, 7300, "Remote-in limit reached").await;
+        assert_eq!(
+            r,
+            Err(ZohoError::Api("7300: Remote-in limit reached".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn limit_text_from_cliq_is_not_a_rate_limit() {
+        let s = server_with_token().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v2/me/checkin"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({"code": "remote_limit", "message": "remote day limit reached"}),
+            ))
+            .mount(&s)
+            .await;
+        let mut c = client(&s, true);
+        assert!(matches!(c.checkin().await, Err(ZohoError::Api(_))));
+        assert_eq!(c.locked_until(Endpoint::Checkin, unix_now()), None);
     }
 
     #[tokio::test]
