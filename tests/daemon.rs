@@ -11,6 +11,7 @@ use wiremock::{Mock, MockGuard, MockServer, ResponseTemplate};
 use workmode::config::{Config, Credentials};
 use workmode::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
 use workmode::ipc::{self, Request};
+use workmode::mail::MailClient;
 use workmode::state::Notice;
 use workmode::zoho::{Bases, ZohoClient};
 
@@ -178,6 +179,10 @@ fn deps(server: &MockServer, cfg: &Config, h: Option<&Harness>) -> (Deps, mpsc::
         browser: Box::new(Browser(browser)),
         ticks: rx,
         clock: Box::new(move || *clock.lock().unwrap()),
+        mail: cfg
+            .mail
+            .as_ref()
+            .map(|m| MailClient::new(&m.url, "mfat_test".into())),
     };
     (deps, tx)
 }
@@ -730,4 +735,321 @@ async fn browser_open_url_calls_ops() {
         assert_eq!(r["ok"], false, "{bad:?}: {r}");
     }
     assert_eq!(h.browser.urls.lock().unwrap().len(), 1);
+}
+
+// --- mail ---
+
+/// mailflow's answers, changeable between polls
+#[derive(Clone, Default)]
+struct Mailflow {
+    status: Arc<Mutex<u16>>,
+    total: Arc<Mutex<u32>>,
+    list: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Mailflow {
+    fn set(&self, total: u32, list: Vec<Value>) {
+        *self.total.lock().unwrap() = total;
+        *self.list.lock().unwrap() = list;
+    }
+}
+
+fn mail(id: &str, from_name: &str, subject: &str) -> Value {
+    serde_json::json!({"id": id, "subject": subject, "from_name": from_name, "from_email": format!("{id}@example.com"),
+        "date": "2026-11-30T09:00:00.000Z", "folder": "INBOX"})
+}
+
+fn mails(n: usize, prefix: &str) -> Vec<Value> {
+    (0..n)
+        .map(|i| mail(&format!("{prefix}{i}"), &format!("{prefix}{i}"), "s"))
+        .collect()
+}
+
+async fn mount_mailflow(s: &MockServer) -> Mailflow {
+    let m = Mailflow {
+        status: Arc::new(Mutex::new(200)),
+        ..Default::default()
+    };
+    let (st, total) = (m.status.clone(), m.total.clone());
+    Mock::given(method("GET"))
+        .and(path("/api/mail/unread-counts"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(*st.lock().unwrap()).set_body_json(
+                serde_json::json!({"total": *total.lock().unwrap(), "complete": true}),
+            )
+        })
+        .mount(s)
+        .await;
+    let (st, list) = (m.status.clone(), m.list.clone());
+    Mock::given(method("GET"))
+        .and(path("/api/mail/messages"))
+        .respond_with(move |_: &wiremock::Request| {
+            let l = list.lock().unwrap().clone();
+            ResponseTemplate::new(*st.lock().unwrap())
+                .set_body_json(serde_json::json!({"messages": l, "total": l.len()}))
+        })
+        .mount(s)
+        .await;
+    m
+}
+
+fn mail_config(s: &MockServer, count: bool, notify: bool) -> Config {
+    Config {
+        mail: Some(workmode::config::MailConfig {
+            url: s.uri(),
+            token_file: "/nonexistent/token".into(),
+            count,
+            notify,
+        }),
+        ..config(true)
+    }
+}
+
+/// A mail daemon whose mailflow first shows `start`.
+async fn start_mail(count: bool, notify: bool, start_list: Vec<Value>) -> (Harness, Mailflow) {
+    let s = zoho_server().await;
+    let me = mount_me(&s, ME_IN).await;
+    std::mem::forget(me);
+    let mf = mount_mailflow(&s).await;
+    mf.set(start_list.len() as u32, start_list);
+    let cfg = mail_config(&s, count, notify);
+    (start(s, cfg, monday(10, 0)).await, mf)
+}
+
+impl Harness {
+    /// One mail poll, finished: the status call waits for the tick (ticks go first)
+    async fn mail_tick(&self) {
+        self.tick(Tick::Mail).await;
+        self.status().await;
+    }
+    async fn mail_hits(&self, p: &str) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().starts_with(p))
+            .count()
+    }
+    fn mail_notices(&self) -> Vec<(String, String, Option<String>)> {
+        let n = self.notices.lock().unwrap();
+        n.iter()
+            .filter(|n| !n.title.starts_with("Work mode"))
+            .map(|n| (n.title.clone(), n.body.clone(), n.open_url.clone()))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn mail_baseline_is_silent() {
+    let (h, _mf) = start_mail(true, true, mails(5, "old")).await;
+    let st = h.status().await;
+    assert_eq!(st["mail"]["unread"], 5);
+    assert_eq!(st["mail"]["enabled"], true);
+    assert_eq!(st["mail"]["url"], h.server.uri());
+    assert!(st["mail"]["last_check"].is_i64());
+    assert!(
+        h.notices.lock().unwrap().is_empty(),
+        "{:?}",
+        h.notice_titles()
+    );
+}
+
+#[tokio::test]
+async fn mail_one_new_notifies_sender_and_subject() {
+    let (h, mf) = start_mail(true, true, mails(5, "old")).await;
+    let mut l = mails(5, "old");
+    l.insert(0, mail("new1", "Jane Doe", "Re: Release planning"));
+    mf.set(6, l);
+    h.mail_tick().await;
+    let st = h.status().await;
+    assert_eq!(st["mail"]["unread"], 6);
+    assert_eq!(
+        h.mail_notices(),
+        vec![(
+            "Jane Doe".into(),
+            "Re: Release planning".into(),
+            Some(h.server.uri())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn mail_many_new_is_one_summary() {
+    let (h, mf) = start_mail(true, true, mails(5, "old")).await;
+    let mut l: Vec<_> = ["A", "B", "C", "D", "E"]
+        .iter()
+        .map(|s| mail(&format!("n{s}"), s, "x"))
+        .collect();
+    l.extend(mails(5, "old"));
+    mf.set(10, l);
+    h.mail_tick().await;
+    h.status().await;
+    assert_eq!(
+        h.mail_notices(),
+        vec![(
+            "5 new mails".into(),
+            "A, B, C, …".into(),
+            Some(h.server.uri())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn mail_fifty_new_is_one_notice() {
+    let (h, mf) = start_mail(true, true, vec![]).await;
+    // the list shows the newest 20 only
+    mf.set(50, mails(20, "new"));
+    h.mail_tick().await;
+    h.status().await;
+    let n = h.mail_notices();
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].0, "50 new mails");
+}
+
+#[tokio::test]
+async fn mail_count_drop_is_silent() {
+    let (h, mf) = start_mail(true, true, mails(6, "old")).await;
+    let lists = h.mail_hits("/api/mail/messages").await;
+    mf.set(2, mails(2, "old"));
+    h.mail_tick().await;
+    assert_eq!(h.status().await["mail"]["unread"], 2);
+    assert!(h.mail_notices().is_empty());
+    assert_eq!(h.mail_hits("/api/mail/messages").await, lists);
+}
+
+#[tokio::test]
+async fn mail_seen_id_never_notifies_twice() {
+    let (h, mf) = start_mail(true, true, mails(2, "old")).await;
+    let x = mail("x", "Jane Doe", "Hello");
+    let mut with_x = mails(2, "old");
+    with_x.push(x);
+    mf.set(3, with_x.clone());
+    h.mail_tick().await;
+    // read on the phone, then marked unread again
+    mf.set(2, mails(2, "old"));
+    h.mail_tick().await;
+    mf.set(3, with_x);
+    h.mail_tick().await;
+    h.status().await;
+    assert_eq!(h.mail_notices().len(), 1, "{:?}", h.mail_notices());
+}
+
+#[tokio::test]
+async fn mail_both_off_makes_no_requests() {
+    let (h, _mf) = start_mail(true, true, mails(1, "old")).await;
+    let r = h
+        .call(Request::MailSettings {
+            count: false,
+            notify: false,
+        })
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let before = h.mail_hits("/api/mail").await;
+    for _ in 0..3 {
+        h.mail_tick().await;
+    }
+    let st = h.status().await;
+    assert_eq!(st["mail"]["enabled"], false);
+    assert_eq!(h.mail_hits("/api/mail").await, before);
+}
+
+#[tokio::test]
+async fn mail_reenable_is_baseline() {
+    let (h, mf) = start_mail(false, false, mails(1, "old")).await;
+    assert_eq!(h.mail_hits("/api/mail").await, 0);
+    // mail arrives while mail is off
+    mf.set(4, mails(4, "new"));
+    h.call(Request::MailSettings {
+        count: true,
+        notify: true,
+    })
+    .await;
+    h.mail_tick().await;
+    let st = h.status().await;
+    assert_eq!(st["mail"]["unread"], 4);
+    assert!(h.mail_notices().is_empty(), "{:?}", h.mail_notices());
+}
+
+#[tokio::test]
+async fn mail_notify_on_is_baseline() {
+    let (h, mf) = start_mail(true, true, mails(5, "old")).await;
+    h.call(Request::MailSettings {
+        count: true,
+        notify: false,
+    })
+    .await;
+    // three mails arrive while notifications are off
+    let mut l = mails(3, "off");
+    l.extend(mails(5, "old"));
+    mf.set(8, l.clone());
+    h.mail_tick().await;
+    h.call(Request::MailSettings {
+        count: true,
+        notify: true,
+    })
+    .await;
+    h.mail_tick().await;
+    // then one really new mail: only that one is announced
+    l.insert(0, mail("fresh", "Jane Doe", "Hello"));
+    mf.set(9, l);
+    h.mail_tick().await;
+    h.status().await;
+    assert_eq!(
+        h.mail_notices(),
+        vec![("Jane Doe".into(), "Hello".into(), Some(h.server.uri()))]
+    );
+}
+
+#[tokio::test]
+async fn mail_auth_error_once_and_recovers() {
+    let (h, mf) = start_mail(true, true, mails(3, "old")).await;
+    *mf.status.lock().unwrap() = 401;
+    h.mail_tick().await;
+    h.mail_tick().await;
+    let st = h.status().await;
+    assert_eq!(st["mail"]["error"]["kind"], "auth");
+    assert_eq!(st["mail"]["unread"], 3);
+    // the Zoho side is not affected
+    assert_eq!(st["error"], Value::Null);
+    assert_eq!(h.notice_titles(), vec!["Work mode: mailflow login failed"]);
+    *mf.status.lock().unwrap() = 200;
+    h.mail_tick().await;
+    assert_eq!(h.status().await["mail"]["error"], Value::Null);
+}
+
+#[tokio::test]
+async fn mail_settings_apply_immediately() {
+    let (h, _mf) = start_mail(true, true, mails(1, "old")).await;
+    let r = h
+        .call(Request::MailSettings {
+            count: false,
+            notify: true,
+        })
+        .await;
+    assert_eq!(r["state"]["mail"]["count"], false);
+    assert_eq!(r["state"]["mail"]["enabled"], true);
+    let before = h.mail_hits("/api/mail/unread-counts").await;
+    h.mail_tick().await;
+    h.status().await;
+    assert_eq!(h.mail_hits("/api/mail/unread-counts").await, before + 1);
+}
+
+#[tokio::test]
+async fn mail_absent_config_means_null_state() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    h.mail_tick().await;
+    assert_eq!(h.status().await["mail"], Value::Null);
+    assert_eq!(h.mail_hits("/api/mail").await, 0);
+    // the plugin sends its settings everywhere; without [mail] that is a no-op
+    assert_eq!(
+        h.call(Request::MailSettings {
+            count: true,
+            notify: true
+        })
+        .await["ok"],
+        true
+    );
 }

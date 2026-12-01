@@ -1,4 +1,5 @@
 pub use crate::hours::Hours;
+use crate::mail::MailItem;
 pub use crate::zoho::Presence;
 use crate::zoho::{ZohoError, presence_label};
 use chrono::{Local, TimeZone};
@@ -19,6 +20,20 @@ pub struct State {
     pub browser_running: bool,
     pub last_sync: Option<i64>,
     pub rate_limited_until: Option<i64>,
+    pub error: Option<ErrorInfo>,
+    /// `None` without a `[mail]` table
+    pub mail: Option<MailState>,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct MailState {
+    /// `count || notify`; mailflow is polled only while enabled
+    pub enabled: bool,
+    pub count: bool,
+    pub notify: bool,
+    pub url: String,
+    pub unread: Option<u32>,
+    pub last_check: Option<i64>,
     pub error: Option<ErrorInfo>,
 }
 
@@ -111,6 +126,66 @@ pub fn with_configured_code(p: Presence, messages: &BTreeMap<String, String>) ->
         },
         None => p,
     }
+}
+
+/// One new mail: sender and subject; several: one summary. `rise` (how much the unread total grew) counts what the
+/// list, capped at 20, cannot show. Clicking opens mailflow.
+pub fn mail_notices(new: &[MailItem], rise: u32, url: &str) -> Vec<Notice> {
+    let n = new.len().max(rise as usize);
+    let open_url = Some(url.to_string());
+    match new {
+        [] => vec![],
+        [one] if n == 1 => vec![Notice {
+            title: if one.sender.is_empty() {
+                "New mail".into()
+            } else {
+                one.sender.clone()
+            },
+            body: if one.subject.is_empty() {
+                "(no subject)".into()
+            } else {
+                one.subject.clone()
+            },
+            open_url,
+        }],
+        _ => {
+            let mut senders: Vec<&str> = vec![];
+            for m in new {
+                if !senders.contains(&m.sender.as_str()) {
+                    senders.push(&m.sender);
+                }
+            }
+            let mut body = senders[..senders.len().min(3)].join(", ");
+            if senders.len() > 3 {
+                body.push_str(", …");
+            }
+            vec![Notice {
+                title: format!("{n} new mails"),
+                body,
+                open_url,
+            }]
+        }
+    }
+}
+
+pub fn mail_error_info(e: &ZohoError) -> ErrorInfo {
+    match e {
+        ZohoError::RateLimited { until } => ErrorInfo {
+            kind: "rate_limited".into(),
+            message: format!("mailflow blocks requests until {}", hm(*until)),
+        },
+        _ => error_info(e),
+    }
+}
+
+pub fn mail_error_notice(e: &ErrorInfo) -> Notice {
+    let title = match e.kind.as_str() {
+        "auth" => "Work mode: mailflow login failed",
+        "rate_limited" => "Work mode: mailflow rate limited",
+        "network" => "Work mode: mailflow unreachable",
+        _ => "Work mode: mailflow error",
+    };
+    notice(title, e.message.clone())
 }
 
 pub fn error_info(e: &ZohoError) -> ErrorInfo {
@@ -219,6 +294,7 @@ mod tests {
             last_sync: Some(1764507240),
             rate_limited_until: None,
             error: None,
+            mail: None,
         }
     }
     fn out() -> State {
@@ -371,7 +447,7 @@ mod tests {
         let want = json!({"daemon_running":true,"checked_in":true,"checkin_since":1764486720,"checkin_text":"Remote In",
            "checkin_allowed":true,"attendance_writes":true,"last_checkout":null,"presence":{"code":"available","message":"Available"},
            "hours":{"today_secs":20520,"week_secs":83520,"daily_target_secs":28800,"weekly_target_secs":144000,"workday":true},
-           "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null});
+           "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null,"mail":null});
         assert_eq!(serde_json::to_value(sample()).unwrap(), want);
     }
 
@@ -444,6 +520,84 @@ mod tests {
         assert_eq!(
             with_configured_code(zoho("away", "Bei der Arbeit"), &messages).code,
             "away"
+        );
+    }
+
+    fn item(id: &str, sender: &str, subject: &str) -> crate::mail::MailItem {
+        crate::mail::MailItem {
+            id: id.into(),
+            sender: sender.into(),
+            subject: subject.into(),
+        }
+    }
+    const URL: &str = "https://mail.example.com";
+
+    #[test]
+    fn mail_notices_single_and_summary() {
+        assert!(mail_notices(&[], 0, URL).is_empty());
+        let one = mail_notices(&[item("1", "Jane Doe", "Re: Release planning")], 1, URL);
+        assert_eq!(
+            one,
+            vec![Notice {
+                title: "Jane Doe".into(),
+                body: "Re: Release planning".into(),
+                open_url: Some(URL.into())
+            }]
+        );
+        assert_eq!(
+            mail_notices(&[item("1", "Jane Doe", "")], 1, URL)[0].body,
+            "(no subject)"
+        );
+        let five: Vec<_> = ["A", "B", "C", "D", "E"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| item(&i.to_string(), s, "x"))
+            .collect();
+        let n = mail_notices(&five, 5, URL);
+        assert_eq!(
+            (n.len(), n[0].title.as_str(), n[0].body.as_str()),
+            (1, "5 new mails", "A, B, C, …")
+        );
+        // senders are counted once; three or fewer need no ellipsis
+        let three = [
+            item("1", "A", "x"),
+            item("2", "A", "y"),
+            item("3", "B", "z"),
+        ];
+        assert_eq!(mail_notices(&three, 3, URL)[0].body, "A, B");
+        // the list is capped at 20: the rise of the total says how many really came
+        assert_eq!(mail_notices(&five, 50, URL)[0].title, "50 new mails");
+    }
+
+    #[test]
+    fn mail_error_wording() {
+        let e = |kind: &str| ErrorInfo {
+            kind: kind.into(),
+            message: "m".into(),
+        };
+        assert_eq!(
+            mail_error_notice(&e("auth")).title,
+            "Work mode: mailflow login failed"
+        );
+        assert_eq!(
+            mail_error_notice(&e("network")).title,
+            "Work mode: mailflow unreachable"
+        );
+        assert_eq!(
+            mail_error_notice(&e("rate_limited")).title,
+            "Work mode: mailflow rate limited"
+        );
+        assert_eq!(
+            mail_error_notice(&e("api")).title,
+            "Work mode: mailflow error"
+        );
+        let until = Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 40, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            mail_error_info(&ZohoError::RateLimited { until }).message,
+            "mailflow blocks requests until 09:40"
         );
     }
 }

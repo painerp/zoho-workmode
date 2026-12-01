@@ -2,7 +2,8 @@ use crate::browser;
 use crate::config::{Config, Credentials};
 use crate::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
 use crate::ipc::{self, Request};
-use crate::state::{Notice, error_info};
+use crate::mail::MailClient;
+use crate::state::{self, Notice, error_info};
 use crate::zoho::{self, Bases, Endpoint, PRESENCE_CODES, ZohoClient};
 use anyhow::{Context, bail};
 use chrono::{Local, NaiveDate, TimeZone};
@@ -54,6 +55,13 @@ enum Cmd {
         /// `open-url` only
         url: Option<String>,
     },
+    /// Turn the mail count and mail notifications on or off (until the daemon restarts)
+    MailSettings {
+        #[arg(long)]
+        count: OnOff,
+        #[arg(long)]
+        notify: OnOff,
+    },
     /// Poll Zoho now
     Refresh,
     /// Print the state as one JSON line now and on every change
@@ -100,6 +108,14 @@ enum RawWhat {
     Attendance,
     /// your attendance report for a date range
     Report,
+    /// mailflow's unread counts and unread INBOX list
+    Mail,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 /// Exit code 0 on success; otherwise the message on stderr and 1.
@@ -166,6 +182,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Cmd::Refresh => Request::Refresh,
+        Cmd::MailSettings { count, notify } => Request::MailSettings {
+            count: count == OnOff::On,
+            notify: notify == OnOff::On,
+        },
     };
     request(&action).await.map(drop)
 }
@@ -314,13 +334,30 @@ async fn auth(region: &str, client_id: &str, grant_code: &str) -> anyhow::Result
 async fn raw(what: RawWhat, dates: &[NaiveDate], config: &Path) -> anyhow::Result<()> {
     match (what, dates) {
         (RawWhat::Report, [_, _])
-        | (RawWhat::Me | RawWhat::Status | RawWhat::Statuses | RawWhat::Attendance, []) => {}
+        | (
+            RawWhat::Me | RawWhat::Status | RawWhat::Statuses | RawWhat::Attendance | RawWhat::Mail,
+            [],
+        ) => {}
         (RawWhat::Report, _) => {
             bail!("`report` takes the first and the last day: raw report 2026-11-23 2026-11-28")
         }
         _ => bail!("only `report` takes dates"),
     }
     let cfg = Config::load(config)?;
+    if let RawWhat::Mail = what {
+        let Some(m) = &cfg.mail else {
+            bail!("no [mail] table in {}", config.display())
+        };
+        // GET only, like the daemon
+        let client = MailClient::new(&m.url, read_mail_token(&m.token_file));
+        let msg = |e: zoho::ZohoError| anyhow::anyhow!(state::mail_error_info(&e).message);
+        let v = serde_json::json!({
+            "unread-counts": client.raw_counts().await.map_err(msg)?,
+            "messages": client.raw_list().await.map_err(msg)?,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
     let creds = Credentials::load(&cfg.credentials_file)?;
     // read calls only, and the write guard off regardless of the config
     let mut client = ZohoClient::new(Bases::for_region(&cfg.region), creds, false)
@@ -331,6 +368,7 @@ async fn raw(what: RawWhat, dates: &[NaiveDate], config: &Path) -> anyhow::Resul
         RawWhat::Status => client.raw_get(Endpoint::StatusCurrent).await,
         RawWhat::Statuses => client.raw_get(Endpoint::Statuses).await,
         RawWhat::Attendance => client.raw_get(Endpoint::Attendance).await,
+        RawWhat::Mail => unreachable!("handled above"),
         RawWhat::Report => {
             let email = client
                 .me()
@@ -435,6 +473,16 @@ fn every(tx: &mpsc::Sender<Tick>, secs: u64, tick: Tick) {
     });
 }
 
+/// The mailflow token (trimmed). Unreadable → empty: mail then shows an auth error instead of the daemon not starting.
+fn read_mail_token(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .map(|t| t.trim().to_string())
+        .unwrap_or_else(|e| {
+            eprintln!("mail: reading {}: {e}", path.display());
+            String::new()
+        })
+}
+
 async fn run_daemon(config: &Path) -> anyhow::Result<()> {
     let cfg = Config::load(config)?;
     let creds = Credentials::load(&cfg.credentials_file)?;
@@ -444,12 +492,18 @@ async fn run_daemon(config: &Path) -> anyhow::Result<()> {
     every(&tx, cfg.poll_interval, Tick::Poll);
     every(&tx, 60, Tick::Hours);
     every(&tx, 900, Tick::Attendance);
+    every(&tx, 60, Tick::Mail);
+    let mail = cfg
+        .mail
+        .as_ref()
+        .map(|m| MailClient::new(&m.url, read_mail_token(&m.token_file)));
     let deps = Deps {
         zoho,
         notifier: Box::new(notify),
         browser: Box::new(WorkBrowser(cfg.clone())),
         ticks,
         clock: Box::new(Local::now),
+        mail,
     };
     daemon::run(cfg, deps, ipc::socket_path()).await
 }
@@ -517,6 +571,7 @@ mod tests {
             last_sync: Some(since),
             rate_limited_until: None,
             error: None,
+            mail: None,
         };
         let v = serde_json::to_value(&state).unwrap();
         assert_eq!(

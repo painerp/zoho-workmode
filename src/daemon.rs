@@ -1,14 +1,16 @@
 use crate::config::Config;
 use crate::hours::{hours, week_start};
 use crate::ipc::Request;
+use crate::mail::{MailClient, MailItem};
 use crate::state::{
-    ErrorInfo, ErrorLatch, Expected, Notice, State, error_info, error_notice, notices,
-    with_configured_code,
+    ErrorInfo, ErrorLatch, Expected, MailState, Notice, State, error_info, error_notice,
+    mail_error_info, mail_error_notice, mail_notices, notices, with_configured_code,
 };
 use crate::zoho::{AttendanceDay, Endpoint, MeInfo, PRESENCE_CODES, ZohoClient, ZohoError};
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ pub enum Tick {
     Poll,
     Hours,
     Attendance,
+    Mail,
 }
 
 pub type BoxFut<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
@@ -41,9 +44,14 @@ pub struct Deps {
     pub browser: Box<dyn BrowserOps + Send>,
     pub ticks: mpsc::Receiver<Tick>,
     pub clock: Box<dyn Fn() -> DateTime<Local> + Send>,
+    /// `None` without a `[mail]` table
+    pub mail: Option<MailClient>,
 }
 
 type Command = (Request, oneshot::Sender<String>);
+
+/// Bound of the remembered mail ids (the list shows at most 20 at a time).
+const MAIL_SEEN_MAX: usize = 1000;
 
 /// A second check-in (or check-out) that Zoho hasn't confirmed yet waits this long: it could add a time
 /// interval in Zoho People, and every changed interval emails the user's manager.
@@ -72,10 +80,13 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
         browser,
         mut ticks,
         clock,
+        mail,
     } = deps;
     let mut d = Daemon::new(cfg, zoho, notifier, browser, clock, lines);
+    d.mail = mail;
     d.poll().await;
     d.attendance().await;
+    d.poll_mail().await;
     d.publish(true);
     loop {
         tokio::select! {
@@ -197,6 +208,14 @@ struct Daemon {
     last_auth_reset: Option<i64>,
     /// from `me`, for People's user report
     email: Option<String>,
+    mail: Option<MailClient>,
+    /// the next list only records what is there (after start, or when notifications get turned on)
+    mail_baseline: bool,
+    mail_last_total: Option<u32>,
+    /// every listed id, oldest first: a mail never notifies twice, also after read → unread
+    mail_seen: VecDeque<String>,
+    /// mail errors have their own latch: a Zoho outage must not hide an expired mailflow token, nor the reverse
+    mail_latch: ErrorLatch,
 }
 
 impl Daemon {
@@ -222,6 +241,15 @@ impl Daemon {
             last_sync: None,
             rate_limited_until: None,
             error: None,
+            mail: cfg.mail.as_ref().map(|m| MailState {
+                enabled: m.count || m.notify,
+                count: m.count,
+                notify: m.notify,
+                url: m.url.clone(),
+                unread: None,
+                last_check: None,
+                error: None,
+            }),
         };
         Daemon {
             cfg,
@@ -243,6 +271,78 @@ impl Daemon {
             last_write: None,
             last_auth_reset: None,
             email: None,
+            mail: None,
+            mail_baseline: true,
+            mail_last_total: None,
+            mail_seen: VecDeque::new(),
+            mail_latch: ErrorLatch::default(),
+        }
+    }
+
+    fn mail_fail(&mut self, e: &ZohoError) {
+        let info = mail_error_info(e);
+        eprintln!("mail: {}: {}", info.kind, info.message);
+        if self.mail_latch.on_error("mail", &info).is_some() {
+            (self.notifier)(mail_error_notice(&info));
+        }
+        if let Some(m) = &mut self.state.mail {
+            m.error = Some(info);
+        }
+    }
+
+    /// The unread total; the list only when notifications are on and the total rose (or for a baseline).
+    async fn poll_mail(&mut self) {
+        let Some(m) = &self.state.mail else { return };
+        if !m.enabled {
+            return;
+        }
+        let (notify, url) = (m.notify, m.url.clone());
+        let total = match &self.mail {
+            Some(c) => c.unread_total().await,
+            None => return,
+        };
+        let total = match total {
+            Ok(t) => t,
+            Err(e) => return self.mail_fail(&e),
+        };
+        let rise = self
+            .mail_last_total
+            .replace(total)
+            .map_or(0, |prev| total.saturating_sub(prev));
+        let now = self.ts();
+        if let Some(m) = &mut self.state.mail {
+            m.unread = Some(total);
+            m.last_check = Some(now);
+        }
+        if notify && (self.mail_baseline || rise > 0) {
+            let list = match &self.mail {
+                Some(c) => c.unread_list().await,
+                None => return,
+            };
+            let items = match list {
+                Ok(items) => items,
+                Err(e) => return self.mail_fail(&e),
+            };
+            let new: Vec<MailItem> = items
+                .into_iter()
+                .filter(|i| !self.mail_seen.contains(&i.id))
+                .collect();
+            for i in &new {
+                self.mail_seen.push_back(i.id.clone());
+                if self.mail_seen.len() > MAIL_SEEN_MAX {
+                    self.mail_seen.pop_front();
+                }
+            }
+            if !self.mail_baseline {
+                for n in mail_notices(&new, rise, &url) {
+                    (self.notifier)(n);
+                }
+            }
+            self.mail_baseline = false;
+        }
+        self.mail_latch.on_success("mail");
+        if let Some(m) = &mut self.state.mail {
+            m.error = None;
         }
     }
 
@@ -466,6 +566,10 @@ impl Daemon {
                 self.attendance().await;
                 self.publish(false);
             }
+            Tick::Mail => {
+                self.poll_mail().await;
+                self.publish(false);
+            }
         }
     }
 
@@ -500,6 +604,23 @@ impl Daemon {
                 };
                 self.publish(false);
                 _ = reply.send(self.reply(r.map_err(|e| format!("{e:#}"))));
+            }
+            Request::MailSettings { count, notify } => {
+                // without [mail] a no-op: the plugin sends its settings on every host
+                let mut just_enabled = false;
+                if let Some(m) = &mut self.state.mail {
+                    if notify && !m.notify {
+                        self.mail_baseline = true;
+                    }
+                    just_enabled = !m.enabled && (count || notify);
+                    (m.count, m.notify, m.enabled) = (count, notify, count || notify);
+                }
+                self.publish(false);
+                _ = reply.send(self.reply(Ok(())));
+                if just_enabled {
+                    self.poll_mail().await;
+                    self.publish(false);
+                }
             }
             Request::Refresh => {
                 if self.state.last_sync.is_none_or(|t| self.ts() - t >= 10) {

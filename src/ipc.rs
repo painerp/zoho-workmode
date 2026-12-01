@@ -21,6 +21,12 @@ pub enum Request {
     },
     Refresh,
     Watch,
+    /// the plugin's "Mail count in the bar" / "Mail notifications"
+    #[serde(rename = "mail_settings")]
+    MailSettings {
+        count: bool,
+        notify: bool,
+    },
 }
 
 fn runtime_dir() -> PathBuf {
