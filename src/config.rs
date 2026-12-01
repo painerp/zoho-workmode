@@ -19,6 +19,19 @@ pub struct Config {
     pub attendance_writes: bool,
     /// Cliq status text per presence code; saved statuses are matched by this text
     pub presence_messages: BTreeMap<String, String>,
+    /// unread work mail from mailflow; `None` = mail off
+    pub mail: Option<MailConfig>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MailConfig {
+    pub url: String,
+    pub token_file: PathBuf,
+    /// default for "Mail count in the bar"
+    pub count: bool,
+    /// default for "Mail notifications"
+    pub notify: bool,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +57,8 @@ struct RawConfig {
     attendance_writes: bool,
     #[serde(default)]
     presence_messages: BTreeMap<String, String>,
+    #[serde(default)]
+    mail: Option<MailConfig>,
 }
 
 fn d_region() -> String {
@@ -133,6 +148,7 @@ impl Config {
             credentials_file: r.credentials_file,
             attendance_writes: r.attendance_writes,
             presence_messages: presence_messages(r.presence_messages)?,
+            mail: r.mail,
         })
     }
 }
@@ -181,6 +197,7 @@ pub(crate) fn test_config() -> Config {
         credentials_file: PathBuf::from("/c"),
         attendance_writes: false,
         presence_messages: default_presence_messages(),
+        mail: None,
     }
 }
 
@@ -251,6 +268,38 @@ mod tests {
     fn config_rejects_unknown_presence_code() {
         let f = write_tmp(
             "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[presence_messages]\nlunch=\"Mittag\"",
+        );
+        assert!(Config::load(f.path()).is_err());
+    }
+
+    #[test]
+    fn config_mail_absent_is_none() {
+        let f = write_tmp("profile_dir=\"/p\"\ncredentials_file=\"/c\"");
+        assert_eq!(Config::load(f.path()).unwrap().mail, None);
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[mail]\nurl=\"https://mail.example.com\"\ntoken_file=\"/t\"\ncount=true\nnotify=false",
+        );
+        let m = Config::load(f.path()).unwrap().mail.unwrap();
+        assert_eq!(
+            m,
+            MailConfig {
+                url: "https://mail.example.com".into(),
+                token_file: "/t".into(),
+                count: true,
+                notify: false
+            }
+        );
+    }
+
+    #[test]
+    fn config_mail_rejects_unknown_key() {
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[mail]\nurl=\"u\"\ntoken_file=\"/t\"\ncount=true\nnotify=true\ntoken=\"x\"",
+        );
+        assert!(Config::load(f.path()).is_err());
+        // and every key is required inside the table
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[mail]\nurl=\"u\"\ntoken_file=\"/t\"",
         );
         assert!(Config::load(f.path()).is_err());
     }

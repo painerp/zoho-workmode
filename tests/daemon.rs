@@ -93,6 +93,7 @@ fn config(writes: bool) -> Config {
         credentials_file: "/nonexistent/credentials".into(),
         attendance_writes: writes,
         presence_messages: workmode::config::default_presence_messages(),
+        mail: None,
     }
 }
 

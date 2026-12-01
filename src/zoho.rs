@@ -117,11 +117,11 @@ pub struct ZohoClient {
     token_cache: Option<PathBuf>,
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn http_client() -> reqwest::Client {
+pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
@@ -130,7 +130,7 @@ fn http_client() -> reqwest::Client {
         .expect("building the HTTP client")
 }
 
-fn network(e: reqwest::Error) -> ZohoError {
+pub(crate) fn network(e: reqwest::Error) -> ZohoError {
     let mut msg = e.to_string();
     let mut src = std::error::Error::source(&e);
     while let Some(s) = src {
@@ -178,7 +178,7 @@ fn id_of(v: &Value) -> Option<String> {
     }
 }
 
-fn truncate(s: &str) -> String {
+pub(crate) fn truncate(s: &str) -> String {
     s.chars().take(300).collect()
 }
 

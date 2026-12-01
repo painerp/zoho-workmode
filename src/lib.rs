@@ -4,5 +4,6 @@ pub mod config;
 pub mod daemon;
 pub mod hours;
 pub mod ipc;
+pub mod mail;
 pub mod state;
 pub mod zoho;
