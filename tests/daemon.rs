@@ -18,6 +18,7 @@ const ME_IN: &str = include_str!("fixtures/me_in.json");
 const ME_OUT: &str = include_str!("fixtures/me_out.json");
 const STATUS_CURRENT: &str = include_str!("fixtures/status_current.json");
 const ATTENDANCE: &str = include_str!("fixtures/attendance_day.json");
+const ATTENDANCE_OPEN: &str = include_str!("fixtures/attendance_open.json");
 const TOKEN: &str = include_str!("fixtures/token.json");
 const USER_REPORT: &str = include_str!("fixtures/user_report.json");
 const STATUSES: &str = include_str!("fixtures/statuses.json");
@@ -637,24 +638,30 @@ async fn mount_entries(s: &MockServer, entries: Value) {
 #[tokio::test]
 async fn open_entry_runs_instead_of_the_cliq_session() {
     let s = zoho_server().await;
-    // Cliq says checked in since 07:48
+    // Cliq says checked in since 07:48; People has 07:48-07:49 closed and 08:16 open ("totalHrs":"00:01")
     let _me = mount_me(&s, ME_IN).await;
-    mount_entries(
-        &s,
-        serde_json::json!([
-            {"checkIn": "01-12-2026 - 07:48", "checkOut": "01-12-2026 - 07:49"},
-            {"checkIn": "01-12-2026 - 10:00", "checkOut": "-"}
-        ]),
-    )
-    .await;
+    Mock::given(method("GET"))
+        .and(path("/people/api/attendance/getAttendanceEntries"))
+        .respond_with(body(ATTENDANCE_OPEN))
+        .with_priority(1)
+        .mount(&s)
+        .await;
     let h = start(
         s,
         config(true),
-        Local.with_ymd_and_hms(2026, 12, 1, 10, 30, 0).unwrap(),
+        Local.with_ymd_and_hms(2026, 12, 1, 8, 46, 0).unwrap(),
     )
     .await;
+    let st = h.status().await;
     // the closed minute plus the open entry's 30 min
-    assert_eq!(h.status().await["hours"]["today_secs"], 60 + 1800);
+    assert_eq!(st["hours"]["today_secs"], 60 + 1800);
+    assert_eq!(
+        st["last_checkout"],
+        Local
+            .with_ymd_and_hms(2026, 12, 1, 7, 49, 0)
+            .unwrap()
+            .timestamp()
+    );
 }
 
 #[tokio::test]
@@ -662,11 +669,11 @@ async fn cliq_session_runs_without_entries() {
     let s = zoho_server().await;
     let _me = mount_me(&s, ME_IN).await;
     mount_entries(&s, serde_json::json!([])).await;
-    // Cliq says checked in since 07:48 (checkin_time 1796107680000)
+    // 10 min after Cliq's checkin_time (1796107680000 ms), in any time zone
     let h = start(
         s,
         config(true),
-        Local.with_ymd_and_hms(2026, 12, 1, 7, 58, 0).unwrap(),
+        Local.timestamp_opt(1796107680 + 600, 0).unwrap(),
     )
     .await;
     assert_eq!(h.status().await["hours"]["today_secs"], 600);
