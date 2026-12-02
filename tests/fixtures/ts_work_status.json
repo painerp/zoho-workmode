@@ -1,0 +1,14 @@
+{"Version":"1.104.5","BackendState":"Running","MagicDNSSuffix":"tail1234.ts.net","CurrentTailnet":{"Name":"example.com","MagicDNSSuffix":"tail1234.ts.net","MagicDNSEnabled":true},
+ "Self":{"HostName":"artemis","DNSName":"artemis-1.tail1234.ts.net.","TailscaleIPs":["100.80.0.1","fd7a:115c:a1e0::1"]},
+ "Peer":{
+  "nodekey:aa01":{"HostName":"build-server","DNSName":"build.tail1234.ts.net.","TailscaleIPs":["100.101.1.2","fd7a:115c:a1e0::102"],"Online":true},
+  "nodekey:aa02":{"HostName":"db1","DNSName":"db1.tail1234.ts.net.","TailscaleIPs":["fd7a:115c:a1e0::103","100.101.1.3"],"Online":true},
+  "nodekey:aa03":{"HostName":"nas","DNSName":"nas.tail1234.ts.net.","TailscaleIPs":["100.101.1.4"],"Online":false},
+  "nodekey:aa04":{"HostName":"shared","DNSName":"shared.other.ts.net.","TailscaleIPs":["100.90.0.9"],"Online":true}
+ },
+ "ExtraRecords":[
+  {"Name":"git.tail1234.ts.net.","Value":"100.100.10.1"},
+  {"Name":"git.tail1234.ts.net.","Type":"AAAA","Value":"fd7a:115c:a1e0:ab12::1"},
+  {"Name":"vault.tail1234.ts.net","Value":"100.100.10.2"},
+  {"Name":"printer.tail1234.ts.net.","Value":"192.168.1.5"}
+ ]}

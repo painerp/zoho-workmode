@@ -29,7 +29,7 @@ pub enum Request {
     },
 }
 
-fn runtime_dir() -> PathBuf {
+pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         // SAFETY: getuid(2) cannot fail

@@ -18,5 +18,6 @@ toml = "1.2.3"
 zbus = "6.6.0"
 
 [dev-dependencies]
+boa_engine = "0.22.0"
 tempfile = "3.27.0"
 wiremock = "0.6.5"

@@ -1,0 +1,7 @@
+{"Version":"1.104.5","BackendState":"Running","MagicDNSSuffix":"tail9999.ts.net",
+ "Self":{"HostName":"artemis","DNSName":"artemis.tail9999.ts.net.","TailscaleIPs":["100.70.0.1"]},
+ "Peer":{
+  "nodekey:bb01":{"HostName":"nas","DNSName":"nas.tail9999.ts.net.","TailscaleIPs":["100.70.0.5"]},
+  "nodekey:bb02":{"HostName":"cit","DNSName":"cit.tail9999.ts.net.","TailscaleIPs":["100.70.0.6","100.101.1.3"]}
+ },
+ "ExtraRecords":null}

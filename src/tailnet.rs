@@ -1,0 +1,462 @@
+//! The work tailnet: snapshots of the work tailscaled's netmap, what counts as a work target, the work-hosts file
+//! that `workmode tailnet is-work` reads, and the work browser's PAC.
+use anyhow::Context;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+macro_rules! gate_addr {
+    () => {
+        "127.0.0.1:1055"
+    };
+}
+
+/// The SOCKS5 gate, shared by the gate, `tailnet nc` and the PAC.
+pub const GATE_ADDR: &str = gate_addr!();
+
+/// Static on purpose (Firefox does not reload a PAC): plain names, `*.ts.net` and Tailscale address literals go to
+/// the gate, which decides; everything else is direct. No DNS helpers, so a name is never resolved locally.
+pub const PAC: &str = concat!(
+    "// workmode: work tailnet names through the gate, everything else direct\n",
+    "function FindProxyForURL(url, host) {\n",
+    "  var h = host.toLowerCase();\n",
+    "  if (h.charAt(0) == \"[\") h = h.substring(1, h.length - 1);\n",
+    "  if (h.charAt(h.length - 1) == \".\") h = h.substring(0, h.length - 1);\n",
+    "  var gate = \"SOCKS5 ",
+    gate_addr!(),
+    "\";\n",
+    "  if (h == \"localhost\") return \"DIRECT\";\n",
+    "  if (h.indexOf(\"fd7a:115c:a1e0:\") == 0) return gate;\n",
+    "  if (h.indexOf(\":\") >= 0) return \"DIRECT\";\n",
+    "  var ip = /^(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(h);\n",
+    "  if (ip) return (ip[1] == 100 && ip[2] >= 64 && ip[2] <= 127) ? gate : \"DIRECT\";\n",
+    "  if (h.indexOf(\".\") < 0) return gate;\n",
+    "  if (/\\.ts\\.net$/.test(h)) return gate;\n",
+    "  return \"DIRECT\";\n",
+    "}\n",
+);
+
+/// 100.64.0.0/10 or fd7a:115c:a1e0::/48: the only addresses the gate dials.
+pub fn is_tailscale(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// Lowercase, no trailing dot, no IPv6 brackets; IPs in canonical form.
+fn normalize(host: &str) -> String {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_lowercase();
+    h.parse::<IpAddr>().map_or(h, |ip| ip.to_string())
+}
+
+fn suffix_of(status: &Value) -> Option<String> {
+    status
+        .get("MagicDNSSuffix")
+        .and_then(Value::as_str)
+        .map(normalize)
+        .filter(|s| !s.is_empty())
+}
+
+fn ips_of(node: &Value) -> Vec<IpAddr> {
+    node.get("TailscaleIPs")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|i| i.as_str()?.parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// The full name and, when it sits right under the MagicDNS suffix, the short name (from `DNSName`, never `HostName`).
+fn names(dns: &str, suffix: Option<&str>) -> Vec<String> {
+    let full = normalize(dns);
+    if full.is_empty() {
+        return vec![];
+    }
+    let short = suffix
+        .and_then(|s| full.strip_suffix(&format!(".{s}")))
+        .filter(|n| !n.contains('.'))
+        .map(String::from);
+    std::iter::once(full).chain(short).collect()
+}
+
+fn peers(status: &Value) -> impl Iterator<Item = &Value> {
+    status
+        .get("Peer")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values())
+}
+
+/// What the work tailnet looks like right now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub backend: String,
+    pub suffix: Option<String>,
+    /// name (short or full) or IP → addresses to dial
+    targets: HashMap<String, Vec<IpAddr>>,
+    short: BTreeSet<String>,
+    /// personal names (short, full) and IPs, for the SSH rule
+    personal: HashSet<String>,
+}
+
+impl Snapshot {
+    /// From the work tailscaled's `status --json` (peers and the Services in `ExtraRecords`) and, optionally, the
+    /// system (personal) tailscaled's.
+    pub fn from_json(work_status: &str, personal_status: Option<&str>) -> anyhow::Result<Snapshot> {
+        let w: Value = serde_json::from_str(work_status).context("work tailnet status")?;
+        let mut snap = Snapshot {
+            backend: w
+                .get("BackendState")
+                .and_then(Value::as_str)
+                .unwrap_or("NoState")
+                .to_string(),
+            suffix: suffix_of(&w),
+            targets: HashMap::new(),
+            short: BTreeSet::new(),
+            personal: HashSet::new(),
+        };
+        for p in peers(&w) {
+            snap.add(
+                p.get("DNSName").and_then(Value::as_str).unwrap_or(""),
+                &ips_of(p),
+            );
+        }
+        for r in w
+            .get("ExtraRecords")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ip) = r
+                .get("Value")
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse().ok())
+            {
+                snap.add(r.get("Name").and_then(Value::as_str).unwrap_or(""), &[ip]);
+            }
+        }
+        if let Some(p) = personal_status {
+            let p: Value = serde_json::from_str(p).context("personal tailnet status")?;
+            let suffix = suffix_of(&p);
+            for n in p.get("Self").into_iter().chain(peers(&p)) {
+                snap.personal.extend(names(
+                    n.get("DNSName").and_then(Value::as_str).unwrap_or(""),
+                    suffix.as_deref(),
+                ));
+                snap.personal
+                    .extend(ips_of(n).iter().map(IpAddr::to_string));
+            }
+        }
+        Ok(snap)
+    }
+
+    fn add(&mut self, dns: &str, ips: &[IpAddr]) {
+        if ips.is_empty() {
+            return;
+        }
+        let names = names(dns, self.suffix.as_deref());
+        if let Some(short) = names.get(1) {
+            self.short.insert(short.clone());
+        }
+        for n in names {
+            self.targets.entry(n).or_default().extend(ips);
+        }
+        for ip in ips {
+            self.targets.entry(ip.to_string()).or_default().push(*ip);
+        }
+    }
+
+    /// The Tailscale IP to dial for a work peer or Service (IPv4 first); `None` for anything else.
+    pub fn work_target(&self, host: &str) -> Option<IpAddr> {
+        let ips = self.targets.get(&normalize(host))?;
+        ips.iter()
+            .copied()
+            .filter(is_tailscale)
+            .min_by_key(IpAddr::is_ipv6)
+    }
+
+    /// SSH goes through the work tailnet only for a work target the personal tailnet does not also know.
+    pub fn is_work_for_ssh(&self, host: &str) -> bool {
+        self.work_target(host).is_some() && !self.personal.contains(&normalize(host))
+    }
+
+    /// Work short names (peers and Services) with a usable address.
+    pub fn short_names(&self) -> Vec<String> {
+        self.short
+            .iter()
+            .filter(|n| self.work_target(n).is_some())
+            .cloned()
+            .collect()
+    }
+}
+
+/// `$XDG_STATE_HOME/workmode/work-hosts` (default `~/.local/state/…`): persistent, read without IPC.
+pub fn hosts_file_path() -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+        });
+    state.join("workmode/work-hosts")
+}
+
+/// Writes `data` to a temp file next to `path` and renames it over: readers see the old or the new file, never half.
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path
+        .file_name()
+        .map_or("file".into(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// One name or IP per line: the SSH-allowed set (work targets the personal tailnet does not also know).
+pub fn write_hosts_file(path: &Path, snap: &Snapshot) -> io::Result<()> {
+    let mut lines: Vec<&str> = snap
+        .targets
+        .keys()
+        .filter(|k| snap.is_work_for_ssh(k))
+        .map(String::as_str)
+        .collect();
+    lines.sort_unstable();
+    write_atomic(path, format!("{}\n", lines.join("\n")).as_bytes())
+}
+
+/// For `is-work`: only the file, never the daemon, so a busy or stopped daemon cannot turn a work name personal.
+/// A missing file means "not work"; the gate then refuses anyway.
+pub fn hosts_file_is_work(path: &Path, host: &str) -> bool {
+    let h = normalize(host);
+    !h.is_empty() && std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|l| l == h))
+}
+
+/// The short names in the work-hosts file (for the work browser's fixup whitelist).
+pub fn hosts_file_short_names(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.is_empty() && !l.contains('.') && !l.contains(':'))
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    const WORK: &str = include_str!("../tests/fixtures/ts_work_status.json");
+    const PERSONAL: &str = include_str!("../tests/fixtures/ts_personal_status.json");
+
+    fn snap() -> Snapshot {
+        Snapshot::from_json(WORK, Some(PERSONAL)).unwrap()
+    }
+    fn ip(s: &str) -> Option<IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn work_target_short_full_dot_case() {
+        let s = snap();
+        assert_eq!(s.backend, "Running");
+        assert_eq!(s.suffix.as_deref(), Some("tail1234.ts.net"));
+        for h in [
+            "build",
+            "BUILD",
+            "build.",
+            "build.tail1234.ts.net",
+            "Build.Tail1234.TS.net.",
+        ] {
+            assert_eq!(s.work_target(h), ip("100.101.1.2"), "{h}");
+        }
+        // IPv4 preferred even when listed second
+        assert_eq!(s.work_target("db1"), ip("100.101.1.3"));
+        // a shared-in node only by its full name
+        assert_eq!(s.work_target("shared.other.ts.net"), ip("100.90.0.9"));
+        assert_eq!(s.work_target("shared"), None);
+    }
+
+    #[test]
+    fn short_name_from_dnsname_not_hostname() {
+        let s = snap();
+        assert_eq!(s.work_target("build-server"), None);
+        assert!(s.short_names().contains(&"build".to_string()));
+        assert!(!s.short_names().contains(&"build-server".to_string()));
+    }
+
+    #[test]
+    fn work_target_service_short_and_full() {
+        let s = snap();
+        assert_eq!(s.work_target("git"), ip("100.100.10.1"));
+        assert_eq!(s.work_target("git.tail1234.ts.net"), ip("100.100.10.1"));
+        assert_eq!(s.work_target("vault"), ip("100.100.10.2"));
+        assert!(s.short_names().contains(&"git".to_string()));
+    }
+
+    #[test]
+    fn work_target_ip_v4_v6() {
+        let s = snap();
+        assert_eq!(s.work_target("100.101.1.2"), ip("100.101.1.2"));
+        assert_eq!(
+            s.work_target("fd7a:115c:a1e0::102"),
+            ip("fd7a:115c:a1e0::102")
+        );
+        assert_eq!(
+            s.work_target("[fd7a:115c:a1e0::102]"),
+            ip("fd7a:115c:a1e0::102")
+        );
+        // a Tailscale address that is no work peer is not a target
+        assert_eq!(s.work_target("100.101.9.9"), None);
+    }
+
+    #[test]
+    fn unknown_is_none() {
+        let s = snap();
+        for h in [
+            "",
+            "mailflow",
+            "example.org",
+            "printer",
+            "192.168.1.5",
+            "artemis-1",
+        ] {
+            assert_eq!(s.work_target(h), None, "{h}");
+        }
+    }
+
+    #[test]
+    fn ssh_rule_personal_wins() {
+        let s = snap();
+        assert!(s.is_work_for_ssh("build"));
+        assert!(s.is_work_for_ssh("git"));
+        // "nas" is also a personal peer: SSH goes personal
+        assert!(!s.is_work_for_ssh("nas"));
+        assert!(s.is_work_for_ssh("nas.tail1234.ts.net"));
+        // db1's IP is also a personal peer's IP
+        assert!(!s.is_work_for_ssh("100.101.1.3"));
+        assert!(s.is_work_for_ssh("db1"));
+        // the gate rule ignores personal peers
+        assert_eq!(s.work_target("nas"), ip("100.101.1.4"));
+    }
+
+    #[test]
+    fn ssh_rule_without_personal_status() {
+        let s = Snapshot::from_json(WORK, None).unwrap();
+        assert!(s.is_work_for_ssh("nas"));
+        assert!(!s.is_work_for_ssh("unknown"));
+    }
+
+    #[test]
+    fn hosts_file_roundtrip_and_missing_file_is_not_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/workmode/work-hosts");
+        assert!(!hosts_file_is_work(&path, "build"));
+        write_hosts_file(&path, &snap()).unwrap();
+        for h in [
+            "build",
+            "Build.",
+            "build.tail1234.ts.net",
+            "git",
+            "100.101.1.2",
+            "db1",
+        ] {
+            assert!(hosts_file_is_work(&path, h), "{h}");
+        }
+        for h in [
+            "nas",
+            "100.101.1.3",
+            "mailflow",
+            "printer",
+            "",
+            "build-server",
+        ] {
+            assert!(!hosts_file_is_work(&path, h), "{h}");
+        }
+        assert_eq!(
+            hosts_file_short_names(&path),
+            vec!["build", "db1", "git", "vault"]
+        );
+    }
+
+    #[test]
+    fn hosts_file_written_atomically() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("work-hosts");
+        std::fs::write(&path, "old\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        write_hosts_file(&path, &snap()).unwrap();
+        // a new file renamed over the old one, never a partly rewritten one
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+        assert!(!hosts_file_is_work(&path, "old"));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "temp file left behind"
+        );
+    }
+
+    fn pac(url: &str, host: &str) -> String {
+        let mut ctx = boa_engine::Context::default();
+        ctx.eval(boa_engine::Source::from_bytes(PAC))
+            .expect("PAC parses");
+        let call = format!(
+            "FindProxyForURL({}, {})",
+            serde_json::json!(url),
+            serde_json::json!(host)
+        );
+        let v = ctx
+            .eval(boa_engine::Source::from_bytes(&call))
+            .expect("FindProxyForURL runs without DNS helpers");
+        v.to_string(&mut ctx).unwrap().to_std_string_escaped()
+    }
+
+    #[test]
+    fn pac_evaluated() {
+        let gate = format!("SOCKS5 {GATE_ADDR}");
+        for (url, host) in [
+            ("http://host/", "host"),
+            ("http://host./", "host."),
+            ("https://x.tail1234.ts.net/", "x.tail1234.ts.net"),
+            ("https://x.other.ts.net/", "x.other.ts.net"),
+            ("http://100.101.1.2/", "100.101.1.2"),
+            ("http://[fd7a:115c:a1e0::1]/", "[fd7a:115c:a1e0::1]"),
+            ("http://[fd7a:115c:a1e0::1]/", "fd7a:115c:a1e0::1"),
+        ] {
+            assert_eq!(pac(url, host), gate, "{host}");
+        }
+        for (url, host) in [
+            (
+                "https://mailflow.local.example.com/",
+                "mailflow.local.example.com",
+            ),
+            ("https://example.org/", "example.org"),
+            ("http://192.168.1.2/", "192.168.1.2"),
+            ("http://100.128.0.1/", "100.128.0.1"),
+            ("http://localhost:8080/", "localhost"),
+            ("http://[::1]/", "::1"),
+        ] {
+            assert_eq!(pac(url, host), "DIRECT", "{host}");
+        }
+    }
+
+    #[test]
+    fn pac_uses_no_dns() {
+        for f in [
+            "dnsResolve",
+            "isInNet",
+            "isResolvable",
+            "myIpAddress",
+            "dnsDomainLevels",
+        ] {
+            assert!(!PAC.contains(f), "{f}");
+        }
+    }
+}

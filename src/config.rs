@@ -21,6 +21,27 @@ pub struct Config {
     pub presence_messages: BTreeMap<String, String>,
     /// unread work mail from mailflow; `None` = mail off
     pub mail: Option<MailConfig>,
+    /// the work tailnet; `None` = off (no gate)
+    pub tailnet: Option<TailnetConfig>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TailnetConfig {
+    /// the systemd user unit of the work tailscaled
+    pub unit: String,
+    /// its LocalAPI socket; relative paths are under `$XDG_RUNTIME_DIR`
+    pub socket: PathBuf,
+}
+
+impl TailnetConfig {
+    pub fn socket_path(&self) -> PathBuf {
+        if self.socket.is_absolute() {
+            self.socket.clone()
+        } else {
+            crate::ipc::runtime_dir().join(&self.socket)
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -59,6 +80,8 @@ struct RawConfig {
     presence_messages: BTreeMap<String, String>,
     #[serde(default)]
     mail: Option<MailConfig>,
+    #[serde(default)]
+    tailnet: Option<TailnetConfig>,
 }
 
 fn d_region() -> String {
@@ -149,6 +172,7 @@ impl Config {
             attendance_writes: r.attendance_writes,
             presence_messages: presence_messages(r.presence_messages)?,
             mail: r.mail,
+            tailnet: r.tailnet,
         })
     }
 }
@@ -198,6 +222,7 @@ pub(crate) fn test_config() -> Config {
         attendance_writes: false,
         presence_messages: default_presence_messages(),
         mail: None,
+        tailnet: None,
     }
 }
 
@@ -302,5 +327,33 @@ mod tests {
             "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[mail]\nurl=\"u\"\ntoken_file=\"/t\"",
         );
         assert!(Config::load(f.path()).is_err());
+    }
+
+    #[test]
+    fn config_tailnet_relative_socket() {
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[tailnet]\nunit=\"tailscale-work.service\"\nsocket=\"tailscale-work/tailscaled.sock\"",
+        );
+        let t = Config::load(f.path()).unwrap().tailnet.unwrap();
+        assert_eq!(t.unit, "tailscale-work.service");
+        assert_eq!(
+            t.socket_path(),
+            crate::ipc::runtime_dir().join("tailscale-work/tailscaled.sock")
+        );
+        let abs = TailnetConfig {
+            unit: "u".into(),
+            socket: "/run/x.sock".into(),
+        };
+        assert_eq!(abs.socket_path(), PathBuf::from("/run/x.sock"));
+        assert_eq!(
+            Config::load(write_tmp("profile_dir=\"/p\"\ncredentials_file=\"/c\"").path())
+                .unwrap()
+                .tailnet,
+            None
+        );
+        let bad = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[tailnet]\nunit=\"u\"\nsocket=\"s\"\nport=1",
+        );
+        assert!(Config::load(bad.path()).is_err());
     }
 }
