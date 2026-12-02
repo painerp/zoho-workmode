@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::tailnet;
 use anyhow::{Context, bail, ensure};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -42,10 +43,45 @@ pub fn running_pid(profile: &Path) -> Option<u32> {
 }
 
 /// Creates the profile and (re)writes `user.js`; `true` when the browser never ran in it (no `prefs.js` yet).
-pub fn prepare_profile(profile: &Path) -> io::Result<bool> {
+/// With the work tailnet (`work_names` = its short names) the profile gets the gate's PAC, HTTPS-Only off (tailnet
+/// traffic is WireGuard-encrypted, its certificates only cover full names) and a fixup whitelist so a typed work
+/// name navigates; without it the proxy is reset.
+pub fn prepare_profile(profile: &Path, work_names: Option<&[String]>) -> io::Result<bool> {
     std::fs::create_dir_all(profile)?;
-    std::fs::write(profile.join("user.js"), USER_JS)?;
+    let pref =
+        |key: &str, value: String| format!("user_pref({}, {value});\n", serde_json::json!(key));
+    let mut prefs = USER_JS.to_string();
+    match work_names {
+        Some(names) => {
+            // written before every launch: Firefox does not reload a PAC that changes
+            let pac = profile.join("work.pac");
+            tailnet::write_atomic(&pac, tailnet::PAC.as_bytes())?;
+            prefs += &pref("network.proxy.type", "2".into());
+            prefs += &pref(
+                "network.proxy.autoconfig_url",
+                serde_json::json!(format!("file://{}", pac.display())).to_string(),
+            );
+            prefs += &pref("dom.security.https_only_mode", "false".into());
+            let safe = |n: &&String| {
+                !n.is_empty()
+                    && n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            };
+            for n in names.iter().filter(safe) {
+                prefs += &pref(&format!("browser.fixup.domainwhitelist.{n}"), "true".into());
+            }
+        }
+        None => prefs += &pref("network.proxy.type", "0".into()),
+    }
+    tailnet::write_atomic(&profile.join("user.js"), prefs.as_bytes())?;
     Ok(!profile.join("prefs.js").exists())
+}
+
+/// The work short names for the whitelist when the work tailnet is configured (from the work-hosts file).
+fn work_names(cfg: &Config) -> Option<Vec<String>> {
+    cfg.tailnet
+        .as_ref()
+        .map(|_| tailnet::hosts_file_short_names(&tailnet::hosts_file_path()))
 }
 
 /// Its own transient unit, so the browser survives a daemon restart.
@@ -88,7 +124,7 @@ pub async fn open(cfg: &Config) -> anyhow::Result<()> {
         let _ = focus().await;
         return Ok(());
     }
-    let first_run = prepare_profile(&cfg.profile_dir)
+    let first_run = prepare_profile(&cfg.profile_dir, work_names(cfg).as_deref())
         .with_context(|| format!("preparing {}", cfg.profile_dir.display()))?;
     let argv = launch_argv(cfg, first_run);
     let status = Command::new(&argv[0])
@@ -139,7 +175,7 @@ pub async fn open_url(cfg: &Config, url: &str) -> anyhow::Result<()> {
         .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
     let running = launching || running_pid(&cfg.profile_dir).is_some();
     let first_run = !running
-        && prepare_profile(&cfg.profile_dir)
+        && prepare_profile(&cfg.profile_dir, work_names(cfg).as_deref())
             .with_context(|| format!("preparing {}", cfg.profile_dir.display()))?;
     let argv = open_url_argv(cfg, running, first_run, url);
     // through systemd-run in both cases: should the hand-over find no instance, the new browser is not the daemon's child
@@ -389,17 +425,65 @@ mod tests {
     }
 
     #[test]
+    fn userjs_with_tailnet_has_pac_https_off_and_whitelist() {
+        let d = tempfile::tempdir().unwrap();
+        prepare_profile(
+            d.path(),
+            Some(&[
+                "build".to_string(),
+                "git".to_string(),
+                "bad\"name".to_string(),
+            ]),
+        )
+        .unwrap();
+        let js = std::fs::read_to_string(d.path().join("user.js")).unwrap();
+        let pac = d.path().join("work.pac");
+        assert_eq!(std::fs::read_to_string(&pac).unwrap(), crate::tailnet::PAC);
+        for line in [
+            r#"user_pref("network.proxy.type", 2);"#.to_string(),
+            format!(
+                r#"user_pref("network.proxy.autoconfig_url", "file://{}");"#,
+                pac.display()
+            ),
+            r#"user_pref("dom.security.https_only_mode", false);"#.to_string(),
+            r#"user_pref("browser.fixup.domainwhitelist.build", true);"#.to_string(),
+            r#"user_pref("browser.fixup.domainwhitelist.git", true);"#.to_string(),
+        ] {
+            assert!(js.contains(&line), "missing {line} in\n{js}");
+        }
+        // a name that could break out of the pref is left out
+        assert!(!js.contains("bad"), "{js}");
+        assert!(js.contains(r#"user_pref("browser.startup.page", 3);"#));
+    }
+
+    #[test]
+    fn userjs_without_tailnet_resets_proxy() {
+        let d = tempfile::tempdir().unwrap();
+        prepare_profile(d.path(), Some(&["build".to_string()])).unwrap();
+        prepare_profile(d.path(), None).unwrap();
+        let js = std::fs::read_to_string(d.path().join("user.js")).unwrap();
+        assert!(
+            js.contains(r#"user_pref("network.proxy.type", 0);"#),
+            "{js}"
+        );
+        assert!(
+            !js.contains("autoconfig_url") && !js.contains("domainwhitelist"),
+            "{js}"
+        );
+    }
+
+    #[test]
     fn prepare_profile_first_run_then_not() {
         let d = tempfile::tempdir().unwrap();
         let profile = d.path().join("workmode");
-        assert!(prepare_profile(&profile).unwrap());
+        assert!(prepare_profile(&profile, None).unwrap());
         assert!(
             std::fs::read_to_string(profile.join("user.js"))
                 .unwrap()
                 .contains(r#"browser.startup.page", 3"#)
         );
         std::fs::write(profile.join("prefs.js"), "").unwrap();
-        assert!(!prepare_profile(&profile).unwrap());
+        assert!(!prepare_profile(&profile, None).unwrap());
     }
 
     fn assert_launch_prefix(argv: &[String]) {

@@ -27,6 +27,10 @@ pub enum Request {
         count: bool,
         notify: bool,
     },
+    /// the work tailnet by hand: "on" | "off"
+    Tailnet {
+        action: String,
+    },
 }
 
 pub fn runtime_dir() -> PathBuf {

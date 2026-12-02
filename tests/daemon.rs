@@ -13,6 +13,7 @@ use workmode::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
 use workmode::ipc::{self, Request};
 use workmode::mail::MailClient;
 use workmode::state::Notice;
+use workmode::tailnet::{OpFut, TailnetOps};
 use workmode::zoho::{Bases, ZohoClient};
 
 const ME_IN: &str = include_str!("fixtures/me_in.json");
@@ -80,6 +81,7 @@ struct Harness {
     browser: Arc<FakeBrowser>,
     clock: Arc<Mutex<DateTime<Local>>>,
     cfg: Config,
+    tailnet: Option<Arc<FakeTailnet>>,
 }
 
 fn config(writes: bool) -> Config {
@@ -184,6 +186,7 @@ fn deps(server: &MockServer, cfg: &Config, h: Option<&Harness>) -> (Deps, mpsc::
             .mail
             .as_ref()
             .map(|m| MailClient::new(&m.url, "mfat_test".into())),
+        tailnet: None,
     };
     (deps, tx)
 }
@@ -199,6 +202,15 @@ async fn wait_for_socket(p: &Path) {
 }
 
 async fn start(server: MockServer, cfg: Config, now: DateTime<Local>) -> Harness {
+    start_with(server, cfg, now, None).await
+}
+
+async fn start_with(
+    server: MockServer,
+    cfg: Config,
+    now: DateTime<Local>,
+    tailnet: Option<Arc<FakeTailnet>>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness {
         server,
@@ -209,8 +221,16 @@ async fn start(server: MockServer, cfg: Config, now: DateTime<Local>) -> Harness
         browser: Default::default(),
         clock: Arc::new(Mutex::new(now)),
         cfg,
+        tailnet,
     };
-    let (d, tx) = deps(&h.server, &h.cfg, Some(&h));
+    let (mut d, tx) = deps(&h.server, &h.cfg, Some(&h));
+    if let Some(t) = &h.tailnet {
+        d.tailnet = Some(daemon::TailnetDeps {
+            ops: t.clone(),
+            snapshots: tokio::sync::watch::channel(None).0,
+            hosts_file: h._dir.path().join("work-hosts"),
+        });
+    }
     h.ticks = tx;
     tokio::spawn(daemon::run(h.cfg.clone(), d, h.socket.clone()));
     wait_for_socket(&h.socket).await;
@@ -1279,4 +1299,315 @@ async fn mail_delayed_delivery_and_the_floor() {
     h.mail_tick().await;
     assert_eq!(h.status().await["mail"]["unread"], 17);
     assert_eq!(h.mail_notices().len(), 1, "{:?}", h.mail_notices());
+}
+
+// --- work tailnet ---
+
+const TS_WORK: &str = include_str!("fixtures/ts_work_status.json");
+const TS_PERSONAL: &str = include_str!("fixtures/ts_personal_status.json");
+
+/// Records start/stop/shields-up; reports `backend` while started.
+struct FakeTailnet {
+    calls: Mutex<Vec<&'static str>>,
+    active: AtomicBool,
+    backend: Mutex<String>,
+    wait: Duration,
+}
+
+fn fake_tailnet(backend: &str, wait: Duration) -> Arc<FakeTailnet> {
+    Arc::new(FakeTailnet {
+        calls: Mutex::default(),
+        active: AtomicBool::new(false),
+        backend: Mutex::new(backend.into()),
+        wait,
+    })
+}
+
+impl TailnetOps for FakeTailnet {
+    fn start(&self) -> OpFut<'_, ()> {
+        Box::pin(async {
+            self.calls.lock().unwrap().push("start");
+            self.active.store(true, SeqCst);
+            Ok(())
+        })
+    }
+    fn stop(&self) -> OpFut<'_, ()> {
+        Box::pin(async {
+            self.calls.lock().unwrap().push("stop");
+            self.active.store(false, SeqCst);
+            Ok(())
+        })
+    }
+    fn shields_up(&self) -> OpFut<'_, ()> {
+        Box::pin(async {
+            self.calls.lock().unwrap().push("shields_up");
+            Ok(())
+        })
+    }
+    fn active(&self) -> OpFut<'_, bool> {
+        Box::pin(async { Ok(self.active.load(SeqCst)) })
+    }
+    fn work_status(&self) -> OpFut<'_, String> {
+        Box::pin(async {
+            Ok(TS_WORK.replace(
+                "\"Running\"",
+                &format!("{:?}", self.backend.lock().unwrap()),
+            ))
+        })
+    }
+    fn personal_status(&self) -> OpFut<'_, String> {
+        Box::pin(async { Ok(TS_PERSONAL.to_string()) })
+    }
+    fn poll_every(&self) -> Duration {
+        Duration::from_millis(50)
+    }
+    fn browser_wait(&self) -> Duration {
+        self.wait
+    }
+}
+
+impl FakeTailnet {
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// Waits up to 2 s for `cond`.
+async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not within 2 s: {what}");
+}
+
+async fn start_tailnet(
+    me: &str,
+    backend: &str,
+    wait: Duration,
+) -> (Harness, Arc<FakeTailnet>, MockGuard) {
+    let s = zoho_server().await;
+    let guard = mount_me(&s, me).await;
+    let t = fake_tailnet(backend, wait);
+    let h = start_with(s, config(true), monday(10, 0), Some(t.clone())).await;
+    (h, t, guard)
+}
+
+#[tokio::test]
+async fn tailnet_checkin_starts_with_shields_up_and_checkout_stops() {
+    let (h, t, me) = start_tailnet(ME_OUT, "Running", Duration::from_secs(20)).await;
+    // out at daemon start: a work tailnet left running is stopped
+    eventually("stop at start", || t.calls() == ["stop"]).await;
+    drop(me);
+    let me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    eventually("start + shields-up", || {
+        t.calls() == ["stop", "start", "shields_up"]
+    })
+    .await;
+    let st = h.status().await;
+    assert_eq!(st["tailnet"]["active"], true);
+    assert_eq!(st["tailnet"]["manual"], false);
+    drop(me);
+    let _me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    eventually("stop", || {
+        t.calls() == ["stop", "start", "shields_up", "stop"]
+    })
+    .await;
+    // the same state again is no transition
+    h.tick(Tick::Poll).await;
+    h.status().await;
+    assert_eq!(t.calls().len(), 4);
+    assert_eq!(h.status().await["tailnet"]["active"], false);
+}
+
+#[tokio::test]
+async fn tailnet_first_me_failure_then_checked_in_starts() {
+    let s = zoho_server().await;
+    let failing = Mock::given(method("GET"))
+        .and(path("/api/v2/me"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount_as_scoped(&s)
+        .await;
+    let t = fake_tailnet("Running", Duration::from_secs(20));
+    let h = start_with(s, config(true), monday(10, 0), Some(t.clone())).await;
+    h.status().await;
+    assert!(t.calls().is_empty(), "{:?}", t.calls());
+    drop(failing);
+    let _me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    eventually("start + shields-up", || {
+        t.calls() == ["start", "shields_up"]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tailnet_checkin_seen_inside_start_command_starts() {
+    let (h, t, me) = start_tailnet(ME_OUT, "Running", Duration::from_millis(100)).await;
+    eventually("stop at start", || t.calls() == ["stop"]).await;
+    // checked in on the phone a moment ago; the start command's own fresh `me` sees it
+    drop(me);
+    let _me = mount_me(&h.server, ME_IN).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    eventually("start + shields-up", || {
+        t.calls() == ["stop", "start", "shields_up"]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tailnet_manual_off_then_checkin_starts_and_clears_manual() {
+    let (h, t, me) = start_tailnet(ME_OUT, "Running", Duration::from_secs(20)).await;
+    eventually("stop at start", || t.calls() == ["stop"]).await;
+    let on = h
+        .call(Request::Tailnet {
+            action: "on".into(),
+        })
+        .await;
+    assert_eq!(on["ok"], true, "{on}");
+    assert_eq!(
+        (
+            on["state"]["tailnet"]["active"].clone(),
+            on["state"]["tailnet"]["manual"].clone()
+        ),
+        (Value::Bool(true), Value::Bool(true))
+    );
+    let off = h
+        .call(Request::Tailnet {
+            action: "off".into(),
+        })
+        .await;
+    assert_eq!(
+        (
+            off["state"]["tailnet"]["active"].clone(),
+            off["state"]["tailnet"]["manual"].clone()
+        ),
+        (Value::Bool(false), Value::Bool(true))
+    );
+    eventually("manual on/off", || {
+        t.calls() == ["stop", "start", "shields_up", "stop"]
+    })
+    .await;
+    drop(me);
+    let _me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    eventually("check-in starts", || t.calls().len() == 6).await;
+    let st = h.status().await;
+    assert_eq!(
+        (
+            st["tailnet"]["active"].clone(),
+            st["tailnet"]["manual"].clone()
+        ),
+        (Value::Bool(true), Value::Bool(false))
+    );
+}
+
+#[tokio::test]
+async fn tailnet_request_publishes_before_replying() {
+    let (h, t, _me) = start_tailnet(ME_OUT, "Running", Duration::from_secs(20)).await;
+    eventually("stop at start", || t.calls() == ["stop"]).await;
+    let stream = tokio::net::UnixStream::connect(&h.socket).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    w.write_all(b"{\"cmd\":\"watch\"}\n").await.unwrap();
+    let mut lines = BufReader::new(r).lines();
+    lines.next_line().await.unwrap().unwrap();
+    let reply = h
+        .call(Request::Tailnet {
+            action: "on".into(),
+        })
+        .await;
+    assert_eq!(reply["state"]["tailnet"]["active"], true);
+    // the watch line with the new switch position is there by the time the reply is: no on → off → on bounce
+    let line = tokio::time::timeout(Duration::from_millis(100), lines.next_line())
+        .await
+        .expect("published before the reply")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["tailnet"]["active"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn tailnet_state_reports_needs_machine_auth() {
+    let (h, _t, _me) = start_tailnet(ME_IN, "NeedsMachineAuth", Duration::from_secs(20)).await;
+    let mut st = h.status().await;
+    for _ in 0..100 {
+        if st["tailnet"]["backend"] == "NeedsMachineAuth" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        st = h.status().await;
+    }
+    assert_eq!(st["tailnet"]["backend"], "NeedsMachineAuth");
+    assert_eq!(st["tailnet"]["active"], true);
+    assert_eq!(st["tailnet"]["error"], Value::Null);
+}
+
+#[tokio::test]
+async fn start_does_not_block_loop_while_waiting() {
+    let (h, _t, _me) = start_tailnet(ME_OUT, "NeedsLogin", Duration::from_millis(800)).await;
+    let t0 = std::time::Instant::now();
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    h.status().await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        h.browser.opens.load(SeqCst),
+        0,
+        "the browser waits for the tailnet"
+    );
+    eventually("opened after the wait", || {
+        h.browser.opens.load(SeqCst) == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_opens_browser_once_running() {
+    // checked in: the work tailnet is started, but not logged in yet
+    let (h, t, _me) = start_tailnet(ME_IN, "NeedsLogin", Duration::from_secs(20)).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.browser.opens.load(SeqCst), 0);
+    *t.backend.lock().unwrap() = "Running".into();
+    eventually("opened once Running", || h.browser.opens.load(SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn start_opens_browser_after_20s_without_running() {
+    // the fake's browser_wait stands in for 20 s
+    let (h, _t, _me) = start_tailnet(ME_OUT, "NeedsLogin", Duration::from_millis(300)).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    eventually("opened after the wait", || {
+        h.browser.opens.load(SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.browser.opens.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tailnet_absent_means_null_state_and_no_gate() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    assert_eq!(h.status().await["tailnet"], Value::Null);
+    let r = h
+        .call(Request::Tailnet {
+            action: "on".into(),
+        })
+        .await;
+    assert_eq!(r["ok"], false);
+    // without [tailnet] the browser opens right away, as before
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    assert_eq!(h.browser.opens.load(SeqCst), 1);
 }

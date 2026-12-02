@@ -1,5 +1,6 @@
 //! The work tailnet: snapshots of the work tailscaled's netmap, what counts as a work target, the work-hosts file
 //! that `workmode tailnet is-work` reads, and the work browser's PAC.
+use crate::config::TailnetConfig;
 use anyhow::Context;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -272,6 +273,87 @@ pub async fn snapshot_task(
             eprintln!("tailnet: writing {}: {e}", hosts_file.display());
         }
         tokio::time::sleep(ops.poll_every()).await;
+    }
+}
+
+/// The real thing: `systemctl --user` for the unit, `tailscale` for both daemons.
+pub struct SystemTailnet {
+    unit: String,
+    socket: String,
+}
+
+impl SystemTailnet {
+    pub fn new(cfg: &TailnetConfig) -> SystemTailnet {
+        SystemTailnet {
+            unit: cfg.unit.clone(),
+            socket: cfg.socket_path().to_string_lossy().into_owned(),
+        }
+    }
+}
+
+async fn run(cmd: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    tokio::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .await
+        .with_context(|| format!("running {cmd}"))
+}
+
+async fn run_ok(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
+    let out = run(cmd, args).await?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{cmd} {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// `status --json` prints JSON also in states it reports with a non-zero exit.
+async fn status_json(args: &[&str]) -> anyhow::Result<String> {
+    let out = run("tailscale", args).await?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    anyhow::ensure!(
+        text.trim_start().starts_with('{'),
+        "tailscale {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(text)
+}
+
+impl TailnetOps for SystemTailnet {
+    fn start(&self) -> OpFut<'_, ()> {
+        Box::pin(async move { run_ok("systemctl", &["--user", "start", &self.unit]).await })
+    }
+    fn stop(&self) -> OpFut<'_, ()> {
+        Box::pin(async move { run_ok("systemctl", &["--user", "stop", &self.unit]).await })
+    }
+    fn shields_up(&self) -> OpFut<'_, ()> {
+        Box::pin(async move {
+            run_ok(
+                "tailscale",
+                &["--socket", &self.socket, "set", "--shields-up"],
+            )
+            .await
+        })
+    }
+    fn active(&self) -> OpFut<'_, bool> {
+        Box::pin(async {
+            Ok(
+                run("systemctl", &["--user", "is-active", "--quiet", &self.unit])
+                    .await?
+                    .status
+                    .success(),
+            )
+        })
+    }
+    fn work_status(&self) -> OpFut<'_, String> {
+        Box::pin(async move { status_json(&["--socket", &self.socket, "status", "--json"]).await })
+    }
+    fn personal_status(&self) -> OpFut<'_, String> {
+        Box::pin(async move { status_json(&["status", "--json"]).await })
     }
 }
 

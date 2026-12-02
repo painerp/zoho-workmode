@@ -364,3 +364,21 @@ async fn localapi_dial_self_is_refused() {
         .expect("refused, not dialled directly");
     assert!(err.to_string().contains("200"), "{err}");
 }
+
+/// `workmode tailnet nc` speaks to the gate with gate::socks_connect.
+#[tokio::test]
+async fn nc_client_through_the_gate() {
+    let (gate, _tx, d) = start_gate(snap("Running"), FakeDialer::default()).await;
+    let mut s = gate::socks_connect(&gate.to_string(), "git", 22)
+        .await
+        .unwrap();
+    s.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+    let mut buf = [0u8; 14];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"SSH-2.0-test\r\n");
+    assert_eq!(*d.dialed.lock().unwrap(), vec![(ip("100.100.10.1"), 22)]);
+    let err = gate::socks_connect(&gate.to_string(), "mailflow", 22)
+        .await
+        .expect_err("refused");
+    assert!(err.to_string().contains("not a work host"), "{err}");
+}

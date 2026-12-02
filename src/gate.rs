@@ -132,6 +132,50 @@ async fn handle(
         .map(drop)
 }
 
+/// The client side, for `workmode tailnet nc`: SOCKS5 CONNECT to `host:port` through the gate at `gate`.
+pub async fn socks_connect(gate: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+    let mut s = TcpStream::connect(gate).await?;
+    s.write_all(&[5, 1, 0]).await?;
+    let mut hello = [0u8; 2];
+    s.read_exact(&mut hello).await?;
+    if hello != [5, 0] {
+        return Err(io::Error::other(
+            "the gate wants an authentication method we do not have",
+        ));
+    }
+    let name = host.as_bytes();
+    let Ok(len) = u8::try_from(name.len()) else {
+        return Err(io::Error::other("host name too long"));
+    };
+    let mut req = vec![5, 1, 0, 3, len];
+    req.extend(name);
+    req.extend(port.to_be_bytes());
+    s.write_all(&req).await?;
+    let mut rep = [0u8; 4];
+    s.read_exact(&mut rep).await?;
+    let addr_len = match rep[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await?;
+            l[0] as usize
+        }
+        _ => 0,
+    };
+    let mut bound = vec![0u8; addr_len + 2];
+    s.read_exact(&mut bound).await?;
+    match rep[1] {
+        OK => Ok(s),
+        NOT_ALLOWED => Err(io::Error::other(format!(
+            "{host} is not a work host the work tailnet can reach now"
+        ))),
+        code => Err(io::Error::other(format!(
+            "the gate could not connect to {host}:{port} (SOCKS reply {code})"
+        ))),
+    }
+}
+
 /// Dials through the work tailscaled's LocalAPI, as `tailscale nc` does: `POST /localapi/v0/dial` upgraded to a
 /// raw stream.
 pub struct LocalApiDialer {

@@ -3,9 +3,10 @@ use crate::hours::{hours, week_start};
 use crate::ipc::Request;
 use crate::mail::{LIST_LIMIT, MailClient};
 use crate::state::{
-    ErrorInfo, ErrorLatch, Expected, MailState, Notice, State, error_info, error_notice,
-    mail_error_info, mail_error_notice, mail_notices, notices, with_configured_code,
+    ErrorInfo, ErrorLatch, Expected, MailState, Notice, State, TailnetState, error_info,
+    error_notice, mail_error_info, mail_error_notice, mail_notices, notices, with_configured_code,
 };
+use crate::tailnet::{self, Snapshot, TailnetOps};
 use crate::zoho::{AttendanceDay, Endpoint, MeInfo, PRESENCE_CODES, ZohoClient, ZohoError};
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Days, Local, NaiveDate, TimeZone};
@@ -15,9 +16,10 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Tick {
@@ -46,6 +48,80 @@ pub struct Deps {
     pub clock: Box<dyn Fn() -> DateTime<Local> + Send>,
     /// `None` without a `[mail]` table
     pub mail: Option<MailClient>,
+    /// `None` without a `[tailnet]` table
+    pub tailnet: Option<TailnetDeps>,
+}
+
+/// The work tailnet's side of the daemon; the gate itself runs outside (it reads the same snapshots).
+pub struct TailnetDeps {
+    pub ops: Arc<dyn TailnetOps>,
+    pub snapshots: watch::Sender<Option<Snapshot>>,
+    pub hosts_file: PathBuf,
+}
+
+/// Messages from the daemon's own background tasks.
+enum Internal {
+    /// a start (with shields-up) or stop finished
+    TailnetDone { on: bool, error: Option<ErrorInfo> },
+    /// `start` waited for the work tailnet (Running or the timeout)
+    OpenBrowser,
+}
+
+struct TailnetCtl {
+    ops: Arc<dyn TailnetOps>,
+    snapshots: watch::Sender<Option<Snapshot>>,
+    wants: mpsc::UnboundedSender<bool>,
+    /// the checked-in state the tailnet last followed; `None` before the first `me`
+    seen: Option<bool>,
+}
+
+/// Starts and stops one at a time, in order, so the loop never waits on systemctl.
+async fn tailnet_control(
+    ops: Arc<dyn TailnetOps>,
+    mut wants: mpsc::UnboundedReceiver<bool>,
+    events: mpsc::UnboundedSender<Internal>,
+) {
+    while let Some(on) = wants.recv().await {
+        let r = if on {
+            start_shielded(&*ops).await
+        } else {
+            ops.stop().await
+        };
+        let error = r.err().map(|e| ErrorInfo {
+            kind: "tailnet".into(),
+            message: format!("{e:#}"),
+        });
+        if let Some(e) = &error {
+            eprintln!("tailnet: {}", e.message);
+        }
+        _ = events.send(Internal::TailnetDone { on, error });
+    }
+}
+
+/// Start, then shields-up (no inbound connections) once the LocalAPI answers; without the shield, stop again.
+async fn start_shielded(ops: &dyn TailnetOps) -> anyhow::Result<()> {
+    ops.start().await?;
+    let mut last = None;
+    for _ in 0..20 {
+        match ops.shields_up().await {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    _ = ops.stop().await;
+    Err(last
+        .expect("tried")
+        .context("shields-up failed, so the work tailnet was stopped again"))
+}
+
+async fn snapshot_changed(
+    rx: &mut Option<watch::Receiver<Option<Snapshot>>>,
+) -> Result<(), watch::error::RecvError> {
+    match rx {
+        Some(rx) => rx.changed().await,
+        None => std::future::pending().await,
+    }
 }
 
 type Command = (Request, oneshot::Sender<String>);
@@ -81,9 +157,39 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
         mut ticks,
         clock,
         mail,
+        tailnet,
     } = deps;
     let mut d = Daemon::new(cfg, zoho, notifier, browser, clock, lines);
     d.mail = mail;
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel();
+    let mut snapshots = None;
+    if let Some(t) = tailnet {
+        tokio::spawn(tailnet::snapshot_task(
+            t.ops.clone(),
+            t.snapshots.clone(),
+            t.hosts_file,
+        ));
+        let (wants, wants_rx) = mpsc::unbounded_channel();
+        tokio::spawn(tailnet_control(
+            t.ops.clone(),
+            wants_rx,
+            internal_tx.clone(),
+        ));
+        snapshots = Some(t.snapshots.subscribe());
+        d.tailnet = Some(TailnetCtl {
+            ops: t.ops,
+            snapshots: t.snapshots,
+            wants,
+            seen: None,
+        });
+        d.state.tailnet = Some(TailnetState {
+            active: false,
+            backend: None,
+            manual: false,
+            error: None,
+        });
+    }
+    d.internal = Some(internal_tx);
     d.poll().await;
     d.attendance().await;
     d.poll_mail().await;
@@ -93,6 +199,8 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
             biased;
             Some(t) = ticks.recv() => d.tick(t).await,
             Some((req, reply)) = cmd_rx.recv() => d.command(req, reply).await,
+            Some(ev) = internal_rx.recv() => d.internal(ev).await,
+            Ok(()) = snapshot_changed(&mut snapshots) => d.snapshot_changed(),
             else => bail!("daemon channels closed"),
         }
     }
@@ -219,6 +327,8 @@ struct Daemon {
     mail_floor: Option<i64>,
     /// mail errors have their own latch: a Zoho outage must not hide an expired mailflow token, nor the reverse
     mail_latch: ErrorLatch,
+    tailnet: Option<TailnetCtl>,
+    internal: Option<mpsc::UnboundedSender<Internal>>,
 }
 
 impl Daemon {
@@ -244,6 +354,7 @@ impl Daemon {
             last_sync: None,
             rate_limited_until: None,
             error: None,
+            tailnet: None,
             mail: cfg.mail.as_ref().map(|m| MailState {
                 enabled: m.count || m.notify,
                 count: m.count,
@@ -280,6 +391,8 @@ impl Daemon {
             mail_seen: VecDeque::new(),
             mail_floor: None,
             mail_latch: ErrorLatch::default(),
+            tailnet: None,
+            internal: None,
         }
     }
 
@@ -404,6 +517,15 @@ impl Daemon {
             self.email = me.email;
         }
         self.me_seen = true;
+        // every check-in/check-out, wherever it is seen first (a poll, `start`, the first `me` after a start)
+        let checked_in = self.state.checked_in;
+        if self
+            .tailnet
+            .as_mut()
+            .is_some_and(|t| t.seen.replace(checked_in) != Some(checked_in))
+        {
+            self.set_tailnet(checked_in, false);
+        }
         if self
             .last_write
             .is_some_and(|(checked_in, _)| checked_in == self.state.checked_in)
@@ -625,6 +747,21 @@ impl Daemon {
                 self.publish(false);
                 _ = reply.send(self.reply(r.map_err(|e| format!("{e:#}"))));
             }
+            Request::Tailnet { action } => {
+                let r = match (action.as_str(), self.tailnet.is_some()) {
+                    (_, false) => {
+                        Err("the work tailnet is not configured (no [tailnet])".to_string())
+                    }
+                    ("on" | "off", true) => {
+                        self.set_tailnet(action == "on", true);
+                        Ok(())
+                    }
+                    _ => Err(format!("unknown tailnet action {action:?} (use on, off)")),
+                };
+                // published before the reply: the plugin's switch follows the state and must not bounce
+                self.publish(false);
+                _ = reply.send(self.reply(r));
+            }
             Request::MailSettings { count, notify } => {
                 // without [mail] a no-op: the plugin sends its settings on every host
                 let mut just_enabled = false;
@@ -705,6 +842,79 @@ impl Daemon {
         r.map(|()| true).map_err(|e| self.command_error(&e))
     }
 
+    fn set_tailnet(&mut self, on: bool, manual: bool) {
+        let Some(t) = &self.tailnet else { return };
+        _ = t.wants.send(on);
+        if let Some(ts) = &mut self.state.tailnet {
+            (ts.active, ts.manual, ts.error) = (on, manual, None);
+        }
+    }
+
+    fn snapshot_changed(&mut self) {
+        let backend = self
+            .tailnet
+            .as_ref()
+            .and_then(|t| t.snapshots.borrow().as_ref().map(|s| s.backend.clone()));
+        if let Some(ts) = &mut self.state.tailnet {
+            ts.backend = backend;
+        }
+        self.publish(false);
+    }
+
+    async fn internal(&mut self, ev: Internal) {
+        match ev {
+            Internal::TailnetDone { on, error } => {
+                if let Some(ts) = &mut self.state.tailnet
+                    && ts.active == on
+                {
+                    // a failed start leaves the switch off
+                    if error.is_some() && on {
+                        ts.active = false;
+                    }
+                    ts.error = error;
+                }
+            }
+            Internal::OpenBrowser => {
+                if let Err(e) = self.browser.open().await {
+                    eprintln!("work browser: {e:#}");
+                }
+            }
+        }
+        self.publish(false);
+    }
+
+    /// With the work tailnet, `start` opens the work browser from a background task once the tailnet is Running (or
+    /// after `browser_wait`), so its first pages already go through the gate; the loop never waits.
+    fn open_browser_when_running(&self) -> bool {
+        let (Some(t), Some(events)) = (&self.tailnet, &self.internal) else {
+            return false;
+        };
+        let (mut rx, wait, events) = (
+            t.snapshots.subscribe(),
+            t.ops.browser_wait(),
+            events.clone(),
+        );
+        tokio::spawn(async move {
+            let running = async {
+                loop {
+                    if rx
+                        .borrow_and_update()
+                        .as_ref()
+                        .is_some_and(|s| s.backend == "Running")
+                    {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            _ = tokio::time::timeout(wait, running).await;
+            _ = events.send(Internal::OpenBrowser);
+        });
+        true
+    }
+
     async fn start_stop(&mut self, start: bool, reply: oneshot::Sender<String>) {
         let written = self.attendance_change(start).await;
         let now = self.ts();
@@ -714,7 +924,9 @@ impl Daemon {
             self.expected.presence_quiet_until = now + self.window();
             self.attendance_due = true;
         }
-        let browser = if start {
+        let browser = if start && self.open_browser_when_running() {
+            Ok(())
+        } else if start {
             self.browser.open().await
         } else {
             self.browser.close().await

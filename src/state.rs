@@ -23,6 +23,20 @@ pub struct State {
     pub error: Option<ErrorInfo>,
     /// `None` without a `[mail]` table
     pub mail: Option<MailState>,
+    /// `None` without a `[tailnet]` table
+    pub tailnet: Option<TailnetState>,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct TailnetState {
+    /// the switch: whether work mode (or the user) wants the work tailnet; set at once, not after it came up
+    pub active: bool,
+    /// the work tailscaled's BackendState ("Running", "NeedsLogin", "NeedsMachineAuth", "Starting", "Stopped");
+    /// null while its unit is not running
+    pub backend: Option<String>,
+    /// set by `tailnet on|off`, cleared by the next check-in/check-out
+    pub manual: bool,
+    pub error: Option<ErrorInfo>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
@@ -295,6 +309,7 @@ mod tests {
             rate_limited_until: None,
             error: None,
             mail: None,
+            tailnet: None,
         }
     }
     fn out() -> State {
@@ -447,7 +462,7 @@ mod tests {
         let want = json!({"daemon_running":true,"checked_in":true,"checkin_since":1764486720,"checkin_text":"Remote In",
            "checkin_allowed":true,"attendance_writes":true,"last_checkout":null,"presence":{"code":"available","message":"Available"},
            "hours":{"today_secs":20520,"week_secs":83520,"daily_target_secs":28800,"weekly_target_secs":144000,"workday":true},
-           "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null,"mail":null});
+           "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null,"mail":null,"tailnet":null});
         assert_eq!(serde_json::to_value(sample()).unwrap(), want);
     }
 

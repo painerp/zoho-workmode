@@ -1,10 +1,12 @@
 use crate::browser;
 use crate::config::{Config, Credentials};
-use crate::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
+use crate::daemon::{self, BoxFut, BrowserOps, Deps, TailnetDeps, Tick};
+use crate::gate;
 use crate::ipc::{self, Request};
 use crate::mail::MailClient;
 use crate::notify;
 use crate::state::{self, Notice, error_info};
+use crate::tailnet;
 use crate::zoho::{self, Bases, Endpoint, PRESENCE_CODES, ZohoClient};
 use anyhow::{Context, bail};
 use chrono::{Local, NaiveDate, TimeZone};
@@ -12,6 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -55,6 +58,11 @@ enum Cmd {
         action: BrowserAction,
         /// `open-url` only
         url: Option<String>,
+    },
+    /// The work tailnet: on/off by hand, and the SSH helpers
+    Tailnet {
+        #[command(subcommand)]
+        cmd: TailnetCmd,
     },
     /// Turn the mail count and mail notifications on or off (until the daemon restarts)
     MailSettings {
@@ -111,6 +119,18 @@ enum RawWhat {
     Report,
     /// mailflow's unread counts and unread INBOX list
     Mail,
+}
+
+#[derive(Subcommand)]
+enum TailnetCmd {
+    /// Turn the work tailnet on (until the next check-in or check-out)
+    On,
+    /// Turn the work tailnet off (until the next check-in or check-out)
+    Off,
+    /// Exit 0 if HOST is a work host for SSH; reads the work-hosts file only and never prints anything
+    IsWork { host: String },
+    /// Connect stdin/stdout to HOST:PORT through the work tailnet gate (an ssh ProxyCommand)
+    Nc { host: String, port: u16 },
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -188,6 +208,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Cmd::Refresh => Request::Refresh,
+        Cmd::Tailnet { cmd } => match cmd {
+            TailnetCmd::On => Request::Tailnet {
+                action: "on".into(),
+            },
+            TailnetCmd::Off => Request::Tailnet {
+                action: "off".into(),
+            },
+            // ssh's `Match exec` runs this for every connection and shows its stderr: exit code only, no output
+            TailnetCmd::IsWork { host } => std::process::exit(
+                if tailnet::hosts_file_is_work(&tailnet::hosts_file_path(), &host) {
+                    0
+                } else {
+                    1
+                },
+            ),
+            TailnetCmd::Nc { host, port } => return nc(&host, port).await,
+        },
         Cmd::MailSettings { count, notify } => Request::MailSettings {
             count: count == OnOff::On,
             notify: notify == OnOff::On,
@@ -468,6 +505,22 @@ fn read_mail_token(path: &Path) -> String {
         })
 }
 
+/// stdin/stdout ↔ HOST:PORT through the gate; refused → error, exit 1.
+async fn nc(host: &str, port: u16) -> anyhow::Result<()> {
+    let stream = gate::socks_connect(tailnet::GATE_ADDR, host, port)
+        .await
+        .with_context(|| format!("work tailnet: {host}:{port}"))?;
+    let (mut r, mut w) = stream.into_split();
+    tokio::spawn(async move {
+        _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
+        _ = w.shutdown().await;
+    });
+    tokio::io::copy(&mut r, &mut tokio::io::stdout()).await?;
+    tokio::io::stdout().flush().await?;
+    // the stdin reader may still block; the connection is over
+    std::process::exit(0)
+}
+
 async fn run_daemon(config: &Path) -> anyhow::Result<()> {
     let cfg = Config::load(config)?;
     let creds = Credentials::load(&cfg.credentials_file)?;
@@ -489,6 +542,22 @@ async fn run_daemon(config: &Path) -> anyhow::Result<()> {
         ticks,
         clock: Box::new(Local::now),
         mail,
+        tailnet: cfg.tailnet.as_ref().map(|t| {
+            let (snapshots, gate_view) = tokio::sync::watch::channel(None);
+            let dialer = gate::LocalApiDialer {
+                socket: t.socket_path(),
+            };
+            tokio::spawn(async move {
+                if let Err(e) = gate::serve(gate_view, dialer).await {
+                    eprintln!("{e:#}");
+                }
+            });
+            TailnetDeps {
+                ops: Arc::new(tailnet::SystemTailnet::new(t)),
+                snapshots,
+                hosts_file: tailnet::hosts_file_path(),
+            }
+        }),
     };
     daemon::run(cfg, deps, ipc::socket_path()).await
 }
@@ -545,6 +614,7 @@ mod tests {
             rate_limited_until: None,
             error: None,
             mail: None,
+            tailnet: None,
         };
         let v = serde_json::to_value(&state).unwrap();
         assert_eq!(
