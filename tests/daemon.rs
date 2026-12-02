@@ -401,17 +401,52 @@ async fn week_total_adds_the_report() {
     );
 }
 
-#[tokio::test]
-async fn stop_checks_out_and_closes_browser() {
+/// `stop` after `worked` seconds of Cliq's session (checked in at 1796107680, a Tuesday 07:48 CET, no People
+/// entries), so today's hours are exactly `worked`; asserts the check-out went out.
+async fn stop_after(
+    worked: i64,
+    cfg: Config,
+    tailnet: Option<Arc<FakeTailnet>>,
+) -> (Harness, MockGuard) {
     let s = zoho_server().await;
-    let _me = mount_me(&s, ME_IN).await;
-    let h = start(s, config(true), monday(10, 0)).await;
+    // entries first: dropping a scoped mock mounted before a prioritized one deactivates the wrong one (wiremock)
+    mount_entries(&s, serde_json::json!([])).await;
+    let me = mount_me(&s, ME_IN).await;
+    let now = Local.timestamp_opt(1796107680 + worked, 0).unwrap();
+    let h = start_with(s, cfg, now, tailnet).await;
+    assert_eq!(h.status().await["hours"]["today_secs"], worked);
     let r = h.call(Request::Stop).await;
     assert_eq!(r["ok"], true, "{r}");
     h.status().await;
     assert_eq!(h.hits("PUT", "/api/v2/me/checkout").await, 1);
+    (h, me)
+}
+
+#[tokio::test]
+async fn stop_at_or_above_the_daily_target_closes_the_browser() {
+    for worked in [8 * 3600, 8 * 3600 + 60] {
+        let (h, _me) = stop_after(worked, config(true), None).await;
+        assert_eq!(h.browser.closes.load(SeqCst), 1, "after {worked} s");
+        assert!(h.notice_titles().is_empty(), "{:?}", h.notice_titles());
+    }
+}
+
+#[tokio::test]
+async fn stop_below_the_daily_target_keeps_the_browser() {
+    // a lunch break: checked out, the work browser stays
+    let (h, _me) = stop_after(8 * 3600 - 60, config(true), None).await;
+    assert_eq!(h.browser.closes.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stop_on_a_non_workday_closes_the_browser() {
+    let cfg = Config {
+        workdays: vec![],
+        ..config(true)
+    };
+    let (h, _me) = stop_after(60, cfg, None).await;
+    assert_eq!(h.status().await["hours"]["daily_target_secs"], 0);
     assert_eq!(h.browser.closes.load(SeqCst), 1);
-    assert!(h.notice_titles().is_empty(), "{:?}", h.notice_titles());
 }
 
 #[tokio::test]
@@ -1722,4 +1757,18 @@ async fn no_work_tailnet_without_the_shield() {
     }
     assert_eq!(st["tailnet"]["error"]["kind"], "tailnet", "{st}");
     assert_eq!(st["tailnet"]["active"], false);
+}
+
+#[tokio::test]
+async fn stop_below_the_target_still_stops_the_tailnet() {
+    let t = fake_tailnet("Running", Duration::from_secs(20));
+    let (h, me) = stop_after(3600, config(true), Some(t.clone())).await;
+    assert_eq!(h.browser.closes.load(SeqCst), 0);
+    drop(me);
+    let _me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    eventually("stop after the check-out", || {
+        t.calls() == ["start", "shields_up", "stop"]
+    })
+    .await;
 }

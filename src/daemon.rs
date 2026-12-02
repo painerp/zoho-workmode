@@ -936,6 +936,9 @@ impl Daemon {
     }
 
     async fn start_stop(&mut self, start: bool, reply: oneshot::Sender<String>) {
+        // judged before the check-out ends the running session: below the daily target (a lunch break) it stays open
+        self.recompute();
+        let close = self.state.hours.today_secs >= self.state.hours.daily_target_secs;
         let written = self.attendance_change(start).await;
         let now = self.ts();
         self.expected.checked_in = Some((start, now + self.window()));
@@ -951,7 +954,11 @@ impl Daemon {
         } else {
             // a browser wait from an earlier `start` must not reopen it
             self.browser_wait += 1;
-            self.browser.close().await
+            if close {
+                self.browser.close().await
+            } else {
+                Ok(())
+            }
         };
         self.state.browser_running = self.browser.running();
         let result = written

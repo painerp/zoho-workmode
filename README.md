@@ -8,7 +8,7 @@ socket instead of calling Zoho themselves, so the Zoho rate limits are spent onc
 ```
 workmode daemon --config <path>        # the daemon (systemd user service)
 workmode status [--json]               # current state
-workmode start | stop                  # check in + open the work browser / check out + close it
+workmode start | stop                  # check in + open the work browser / check out (+ close it once today reached the daily target)
 workmode presence <code>               # available, busy, away, dnd, invisible
 workmode browser open|focus|close
 workmode browser open-url <url>        # a new tab in the work browser (starts it if needed)
