@@ -13,6 +13,9 @@ workmode presence <code>               # available, busy, away, dnd, invisible
 workmode browser open|focus|close
 workmode browser open-url <url>        # a new tab in the work browser (starts it if needed)
 workmode mail-settings --count on|off --notify on|off
+workmode tailnet on|off                # the work tailnet by hand (until the next check-in/check-out)
+workmode tailnet is-work <host>        # exit 0 if <host> is a work host for SSH (file only, prints nothing)
+workmode tailnet nc <host> <port>      # stdin/stdout through the work tailnet gate (ssh ProxyCommand)
 workmode refresh                       # poll Zoho now
 workmode watch                         # state as JSON lines, now and on every change
 workmode auth --region eu --client-id ID <grant-code>
@@ -89,6 +92,37 @@ several in one poll as "N new mails" with the first senders. Clicking such a not
 work browser. `mail-settings` (the plugin's settings) applies at once and lasts until the daemon restarts; until a
 client sends it, `count`/`notify` from the config apply. An unreadable `token_file` shows as a mail `auth` error.
 
+```toml
+[tailnet]                         # optional; absent = no work tailnet, no gate. Both keys required.
+unit = "tailscale-work.service"   # the systemd user unit of a userspace work tailscaled
+socket = "tailscale-work/tailscaled.sock"   # its LocalAPI socket; relative = under $XDG_RUNTIME_DIR
+```
+
+**Work tailnet.** A second tailscaled for the work tailnet (userspace networking, no TUN, routes or DNS changes;
+no SOCKS/HTTP listener of its own) runs as a user unit next to the personal (system) one. The daemon starts it on
+every check-in (also the first one it sees after its own start, from the phone included) and stops it on every
+check-out; after each start it runs `tailscale --socket <sock> set --shields-up` (no inbound connections; if that
+fails the unit is stopped again). `tailnet on|off` overrides this until the next check-in/check-out or daemon
+restart.
+
+All work traffic goes through a SOCKS5 gate in the daemon on `127.0.0.1:1055`. It forwards a connection only while
+the work tailscaled is `Running` and the target is a work peer or a work Tailscale Service (short name, full
+`*.ts.net` name or tailnet IP), dialling its Tailscale IP (100.64.0.0/10, fd7a:115c:a1e0::/48 only) through the work
+tailscaled's LocalAPI (`/localapi/v0/dial`). Everything else is refused: never a fallback to the host (personal)
+network, also not when tailscaled itself answers "dial it yourself". The snapshot behind it is refreshed every 2 s.
+
+- SSH and git over SSH: in the system ssh config, `Match exec "workmode tailnet is-work %h"` with
+  `ProxyCommand workmode tailnet nc %h %p`. `is-work` reads only `$XDG_STATE_HOME/workmode/work-hosts`
+  (default `~/.local/state/…`; one work name or IP per line, kept while the tailnet is down), never the daemon, and
+  prints nothing; a name the personal tailnet also knows goes personal. Services work by their short name:
+  `ssh git`, `git clone git@git:org/repo.git`. Use `workmode tailnet nc`, not `tailscale nc`: the latter dials
+  non-tailnet addresses directly.
+- The work browser's profile gets a static PAC (`work.pac`, written before each launch): plain names, `*.ts.net`
+  names and Tailscale address literals go to the gate, everything else (mailflow too) direct; plus HTTPS-Only off and
+  `browser.fixup.domainwhitelist.<name>` for the known work short names. With the work tailnet configured, `start`
+  opens the work browser once the work tailnet is `Running` (at most 20 s later). Without `[tailnet]` the profile's
+  proxy is reset.
+
 `presence <code>` sets the saved Cliq status whose text is `presence_messages[code]` (saved statuses carry no
 code); if there is none, it creates it once. Only the five codes are allowed as keys; missing ones keep their
 default. The other way round, the state's `presence.code` is the code whose text matches Zoho's current status
@@ -118,7 +152,8 @@ that saves the session), falling back to SIGTERM.
 Requests: `{"cmd":"status"}`, `{"cmd":"start"}`, `{"cmd":"stop"}`, `{"cmd":"presence","code":"busy"}`,
 `{"cmd":"browser","action":"open"|"focus"|"close"}`, `{"cmd":"browser","action":"open_url","url":"https://…"}`
 (`url` only for `open_url`, http(s) only), `{"cmd":"mail_settings","count":bool,"notify":bool}` (ignored without
-`[mail]`), `{"cmd":"refresh"}`, `{"cmd":"watch"}`.
+`[mail]`), `{"cmd":"tailnet","action":"on"|"off"}` (published before the reply), `{"cmd":"refresh"}`,
+`{"cmd":"watch"}`.
 
 Replies: `{"ok":true,"state":<State>}` or `{"ok":false,"error":"<message>"}`. `start`, `stop` and `presence`
 reply right after the write and the browser action; the follow-up refresh arrives via `watch`. `watch` replies
@@ -133,7 +168,8 @@ State:
  "hours":{"today_secs":20520,"week_secs":83520,"daily_target_secs":28800,"weekly_target_secs":144000,"workday":true},
  "browser_running":true,"last_sync":1764507240,"rate_limited_until":null,"error":null,
  "mail":{"enabled":true,"count":true,"notify":true,"url":"https://mailflow.example.com","unread":5,
-         "last_check":1764507230,"error":null}}
+         "last_check":1764507230,"error":null},
+ "tailnet":{"active":true,"backend":"Running","manual":false,"error":null}}
 ```
 
 `presence` and `last_sync` may be `null` before the first successful poll. Times are epoch seconds;
@@ -142,6 +178,10 @@ State:
 `{"kind":K,"message":M}` with K one of `auth`, `rate_limited`, `checkin_not_allowed`, `network`, `api`.
 `mail` is `null` without a `[mail]` table; `enabled` = `count || notify`; `unread` and `last_check` are `null`
 until the first successful poll; `mail.error` has the same shape and kinds (Zoho's `error` stays separate).
+`tailnet` is `null` without a `[tailnet]` table; `active` is the switch (what work mode or `tailnet on|off` wants,
+set at once), `backend` what the work tailscaled reports (`Running`, `NeedsLogin`, `NeedsMachineAuth`, `Starting`,
+`Stopped`; `null` while its unit is not running), `manual` whether `tailnet on|off` set it, `error` (kind
+`tailnet`) when a start or stop failed.
 
 Notifications come from the daemon only, with the app name `Work mode`.
 
