@@ -1312,21 +1312,37 @@ struct FakeTailnet {
     active: AtomicBool,
     backend: Mutex<String>,
     wait: Duration,
+    /// shields-up fails this many more times
+    shield_failures: AtomicUsize,
+    /// the next start fails (after `start_delay`)
+    start_fails: AtomicBool,
+    start_delay: Duration,
 }
 
 fn fake_tailnet(backend: &str, wait: Duration) -> Arc<FakeTailnet> {
-    Arc::new(FakeTailnet {
+    Arc::new(fake_tailnet_with(backend, wait, Duration::ZERO))
+}
+
+fn fake_tailnet_with(backend: &str, wait: Duration, start_delay: Duration) -> FakeTailnet {
+    FakeTailnet {
         calls: Mutex::default(),
         active: AtomicBool::new(false),
         backend: Mutex::new(backend.into()),
         wait,
-    })
+        shield_failures: AtomicUsize::new(0),
+        start_fails: AtomicBool::new(false),
+        start_delay,
+    }
 }
 
 impl TailnetOps for FakeTailnet {
     fn start(&self) -> OpFut<'_, ()> {
         Box::pin(async {
             self.calls.lock().unwrap().push("start");
+            tokio::time::sleep(self.start_delay).await;
+            if self.start_fails.swap(false, SeqCst) {
+                anyhow::bail!("systemctl: unit failed");
+            }
             self.active.store(true, SeqCst);
             Ok(())
         })
@@ -1341,6 +1357,10 @@ impl TailnetOps for FakeTailnet {
     fn shields_up(&self) -> OpFut<'_, ()> {
         Box::pin(async {
             self.calls.lock().unwrap().push("shields_up");
+            if self.shield_failures.load(SeqCst) > 0 {
+                self.shield_failures.fetch_sub(1, SeqCst);
+                anyhow::bail!("tailscale: no LocalAPI yet");
+            }
             Ok(())
         })
     }
@@ -1363,6 +1383,9 @@ impl TailnetOps for FakeTailnet {
     }
     fn browser_wait(&self) -> Duration {
         self.wait
+    }
+    fn shield_retry(&self) -> (usize, Duration) {
+        (3, Duration::from_millis(10))
     }
 }
 
@@ -1610,4 +1633,93 @@ async fn tailnet_absent_means_null_state_and_no_gate() {
     // without [tailnet] the browser opens right away, as before
     assert_eq!(h.call(Request::Start).await["ok"], true);
     assert_eq!(h.browser.opens.load(SeqCst), 1);
+}
+
+// --- final review fixes ---
+
+#[tokio::test]
+async fn stop_during_the_browser_wait_cancels_the_open() {
+    let (h, _t, _me) = start_tailnet(ME_OUT, "NeedsLogin", Duration::from_millis(300)).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    assert_eq!(h.call(Request::Stop).await["ok"], true);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    h.status().await;
+    assert_eq!(
+        h.browser.opens.load(SeqCst),
+        0,
+        "the work browser reopened after stop"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_tailnet_result_does_not_flip_the_switch() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_OUT).await;
+    let t = Arc::new(fake_tailnet_with(
+        "Running",
+        Duration::from_secs(20),
+        Duration::from_millis(150),
+    ));
+    t.start_fails.store(true, SeqCst);
+    let h = start_with(s, config(true), monday(10, 0), Some(t.clone())).await;
+    eventually("stop at start", || t.calls() == ["stop"]).await;
+    // on (its start fails, slowly), off, on again while that first start is still running
+    for action in ["on", "off", "on"] {
+        assert_eq!(
+            h.call(Request::Tailnet {
+                action: action.into()
+            })
+            .await["ok"],
+            true
+        );
+    }
+    eventually("all three done", || {
+        t.calls() == ["stop", "start", "stop", "start", "shields_up"]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let st = h.status().await;
+    assert_eq!(st["tailnet"]["active"], true, "{st}");
+    assert_eq!(st["tailnet"]["error"], Value::Null, "{st}");
+    assert!(t.active.load(SeqCst));
+}
+
+#[tokio::test]
+async fn no_work_tailnet_without_the_shield() {
+    let (h, t, me) = start_tailnet(ME_OUT, "Running", Duration::from_secs(20)).await;
+    eventually("stop at start", || t.calls() == ["stop"]).await;
+    // a shields-up that answers on its second try is fine
+    t.shield_failures.store(1, SeqCst);
+    drop(me);
+    let me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    eventually("shielded start", || {
+        t.calls() == ["stop", "start", "shields_up", "shields_up"]
+    })
+    .await;
+    assert_eq!(h.status().await["tailnet"]["error"], Value::Null);
+    drop(me);
+    let me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    eventually("stop", || t.calls().len() == 5).await;
+    // one that never succeeds: the unit is stopped again, the switch goes off, the error says why
+    t.shield_failures.store(usize::MAX, SeqCst);
+    drop(me);
+    let _me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    eventually("stopped again", || {
+        t.calls().get(5..) == Some(&["start", "shields_up", "shields_up", "shields_up", "stop"][..])
+    })
+    .await;
+    assert!(!t.active.load(SeqCst));
+    let mut st = h.status().await;
+    for _ in 0..100 {
+        if st["tailnet"]["error"] != Value::Null {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        st = h.status().await;
+    }
+    assert_eq!(st["tailnet"]["error"]["kind"], "tailnet", "{st}");
+    assert_eq!(st["tailnet"]["active"], false);
 }

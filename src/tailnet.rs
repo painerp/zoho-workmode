@@ -166,7 +166,12 @@ impl Snapshot {
         if ips.is_empty() {
             return;
         }
-        let names = names(dns, self.suffix.as_deref());
+        let mut names = names(dns, self.suffix.as_deref());
+        // only *.ts.net names: a work control plane could publish any name (github.com, a homelab name), and SSH
+        // would then route it into the work tailnet; the IPs stay reachable as IPs
+        if !names.first().is_some_and(|full| full.ends_with(".ts.net")) {
+            names.clear();
+        }
         if let Some(short) = names.get(1) {
             self.short.insert(short.clone());
         }
@@ -236,41 +241,58 @@ pub trait TailnetOps: Send + Sync {
     fn browser_wait(&self) -> Duration {
         Duration::from_secs(20)
     }
+    /// shields-up attempts after a start (the LocalAPI may need a moment), and the pause between them
+    fn shield_retry(&self) -> (usize, Duration) {
+        (20, Duration::from_millis(500))
+    }
 }
 
-/// `None` while the unit is not active; otherwise what its status says (`Starting` until it answers).
-pub async fn take_snapshot(ops: &dyn TailnetOps) -> Option<Snapshot> {
+/// `None` while the unit is not active; otherwise what its status says (`Starting` until it answers). The personal
+/// side comes from the last Running answer of the system tailscaled: a restart or a stopped tailscaled must not make
+/// a name both tailnets know look like work for SSH.
+pub async fn take_snapshot(
+    ops: &dyn TailnetOps,
+    personal: &mut Option<String>,
+) -> Option<Snapshot> {
     if !ops.active().await.unwrap_or(false) {
         return None;
     }
     let Ok(work) = ops.work_status().await else {
         return Some(Snapshot::starting());
     };
-    let personal = ops.personal_status().await.ok();
+    if let Ok(p) = ops.personal_status().await
+        && serde_json::from_str::<Value>(&p).is_ok_and(|v| v["BackendState"] == "Running")
+    {
+        *personal = Some(p);
+    }
     Some(Snapshot::from_json(&work, personal.as_deref()).unwrap_or_else(|_| Snapshot::starting()))
 }
 
 /// Refreshes the snapshot every `poll_every` (local calls only), so the gate stops forwarding within one round
-/// after the work tailscaled stops; while Running it also keeps the work-hosts file current.
+/// after the work tailscaled stops; while Running it also keeps the work-hosts and work-names files current.
 pub async fn snapshot_task(
     ops: Arc<dyn TailnetOps>,
     tx: watch::Sender<Option<Snapshot>>,
     hosts_file: PathBuf,
 ) {
+    let names_file = names_file_path(&hosts_file);
+    let (mut personal, mut last) = (None, None);
     loop {
-        let snap = take_snapshot(&*ops).await;
-        let changed = tx.send_if_modified(|cur| {
-            let changed = *cur != snap;
-            if changed {
-                cur.clone_from(&snap);
+        let snap = take_snapshot(&*ops, &mut personal).await;
+        if snap != last {
+            // the files first: whoever wakes on the new snapshot (the work browser) reads them
+            if let Some(s) = snap.as_ref().filter(|s| s.backend == "Running") {
+                for (path, r) in [
+                    (&hosts_file, write_hosts_file(&hosts_file, s)),
+                    (&names_file, write_names_file(&names_file, s)),
+                ] {
+                    if let Err(e) = r {
+                        eprintln!("tailnet: writing {}: {e}", path.display());
+                    }
+                }
             }
-            changed
-        });
-        if changed
-            && let Some(s) = snap.as_ref().filter(|s| s.backend == "Running")
-            && let Err(e) = write_hosts_file(&hosts_file, s)
-        {
-            eprintln!("tailnet: writing {}: {e}", hosts_file.display());
+            tx.send_replace(snap.clone());
+            last = snap;
         }
         tokio::time::sleep(ops.poll_every()).await;
     }
@@ -399,11 +421,25 @@ pub fn hosts_file_is_work(path: &Path, host: &str) -> bool {
     !h.is_empty() && std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|l| l == h))
 }
 
-/// The short names in the work-hosts file (for the work browser's fixup whitelist).
-pub fn hosts_file_short_names(path: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.lines()
-        .filter(|l| !l.is_empty() && !l.contains('.') && !l.contains(':'))
+/// Next to the work-hosts file: every work short name, also those the personal tailnet knows too (the work browser
+/// takes work names; only SSH lets the personal tailnet win).
+pub fn names_file_path(hosts_file: &Path) -> PathBuf {
+    hosts_file.with_file_name("work-names")
+}
+
+pub fn write_names_file(path: &Path, snap: &Snapshot) -> io::Result<()> {
+    write_atomic(
+        path,
+        format!("{}\n", snap.short_names().join("\n")).as_bytes(),
+    )
+}
+
+/// For the work browser's fixup whitelist; empty when there is no file yet.
+pub fn read_names_file(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
         .map(String::from)
         .collect()
 }
@@ -540,10 +576,6 @@ mod tests {
         ] {
             assert!(!hosts_file_is_work(&path, h), "{h}");
         }
-        assert_eq!(
-            hosts_file_short_names(&path),
-            vec!["build", "db1", "git", "vault"]
-        );
     }
 
     #[test]
@@ -619,5 +651,35 @@ mod tests {
         ] {
             assert!(!PAC.contains(f), "{f}");
         }
+    }
+
+    #[test]
+    fn names_outside_ts_net_are_no_targets() {
+        // a work control plane could publish any name; only *.ts.net names (and short names under the suffix) count
+        let w = r#"{"BackendState":"Running","MagicDNSSuffix":"tail1234.ts.net","Peer":{"k":{"DNSName":"github.com.","TailscaleIPs":["100.101.7.7"]}},
+            "ExtraRecords":[{"Name":"attic.local.example.com.","Value":"100.100.10.9"},{"Name":"git.tail1234.ts.net.","Value":"100.100.10.1"}]}"#;
+        let s = Snapshot::from_json(w, None).unwrap();
+        for h in ["github.com", "attic.local.example.com", "attic"] {
+            assert_eq!(s.work_target(h), None, "{h}");
+        }
+        assert_eq!(s.work_target("git"), ip("100.100.10.1"));
+        // their tailnet IPs stay reachable by IP
+        assert_eq!(s.work_target("100.101.7.7"), ip("100.101.7.7"));
+    }
+
+    #[test]
+    fn names_file_has_every_work_short_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hosts, names) = (dir.path().join("work-hosts"), dir.path().join("work-names"));
+        write_hosts_file(&hosts, &snap()).unwrap();
+        write_names_file(&names, &snap()).unwrap();
+        // "nas" is personal for SSH, but the work browser takes work names (work context)
+        assert!(!hosts_file_is_work(&hosts, "nas"));
+        assert_eq!(
+            read_names_file(&names),
+            vec!["build", "db1", "git", "nas", "vault"]
+        );
+        assert!(read_names_file(&dir.path().join("missing")).is_empty());
+        assert_eq!(names_file_path(&hosts), dir.path().join("work-names"));
     }
 }

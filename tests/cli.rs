@@ -59,3 +59,31 @@ fn is_work_is_silent_without_a_file() {
     assert!(code == 1 || unsafe { libc::geteuid() } == 0);
     assert_eq!(is_work(dir.path(), ""), (1, String::new(), String::new()));
 }
+
+#[test]
+fn is_work_is_silent_for_any_arguments() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_workmode"))
+            .args(["tailnet", "is-work"])
+            .args(args)
+            .env("XDG_STATE_HOME", dir.path())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let silent_no = (1, String::new(), String::new());
+    assert_eq!(run(&[]), silent_no, "no host");
+    assert_eq!(run(&["--help".as_ref()]), silent_no, "--help");
+    assert_eq!(run(&["a".as_ref(), "b".as_ref()]), silent_no, "two hosts");
+    assert_eq!(
+        run(&[std::ffi::OsStr::from_bytes(b"\xff\xfe")]),
+        silent_no,
+        "not UTF-8"
+    );
+}

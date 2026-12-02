@@ -1,7 +1,7 @@
 //! The SOCKS5 gate for the work tailnet: forwards a connection only while the work tailnet is Running and only to a
 //! work peer or Service, dialling its Tailscale IP through the work tailscaled's LocalAPI. Everything else is
 //! refused; there is no fallback to the host (personal) network.
-use crate::tailnet::{GATE_ADDR, Snapshot, is_tailscale};
+use crate::tailnet::{Snapshot, is_tailscale};
 use anyhow::Context;
 use std::future::Future;
 use std::io;
@@ -29,15 +29,9 @@ const REFUSED: u8 = 5;
 const COMMAND_NOT_SUPPORTED: u8 = 7;
 const ADDRESS_NOT_SUPPORTED: u8 = 8;
 
-/// The gate on its fixed address.
-pub async fn serve(
-    snap: watch::Receiver<Option<Snapshot>>,
-    dialer: impl Dialer,
-) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(GATE_ADDR)
-        .await
-        .with_context(|| format!("binding the work tailnet gate on {GATE_ADDR}"))?;
-    serve_on(listener, snap, dialer).await
+/// The gate's listener; an address someone else holds is an error (that someone would get the work traffic).
+pub async fn bind(addr: &str) -> anyhow::Result<TcpListener> {
+    TcpListener::bind(addr).await.with_context(|| format!("the work tailnet gate cannot listen on {addr}, which would leave work traffic to whatever holds it"))
 }
 
 pub async fn serve_on(

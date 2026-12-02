@@ -141,6 +141,19 @@ enum OnOff {
 
 /// Exit code 0 on success; otherwise the message on stderr and 1.
 pub async fn main() -> std::process::ExitCode {
+    // before clap, which would print for odd arguments: ssh's `Match exec` runs this for every connection and shows
+    // its stderr, so whatever it gets, it answers by exit code only
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "tailnet") && args.get(2).is_some_and(|a| a == "is-work") {
+        let host = (args.len() == 4).then(|| args[3].to_str()).flatten();
+        let work =
+            host.is_some_and(|h| tailnet::hosts_file_is_work(&tailnet::hosts_file_path(), h));
+        return if work {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     match run(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -521,6 +534,28 @@ async fn nc(host: &str, port: u16) -> anyhow::Result<()> {
     std::process::exit(0)
 }
 
+/// Binds the gate first: if its address is taken, the daemon does not run (that listener would get the work traffic).
+async fn tailnet_deps(
+    t: &crate::config::TailnetConfig,
+    gate_addr: &str,
+) -> anyhow::Result<TailnetDeps> {
+    let listener = gate::bind(gate_addr).await?;
+    let (snapshots, gate_view) = tokio::sync::watch::channel(None);
+    let dialer = gate::LocalApiDialer {
+        socket: t.socket_path(),
+    };
+    tokio::spawn(async move {
+        if let Err(e) = gate::serve_on(listener, gate_view, dialer).await {
+            eprintln!("work tailnet gate: {e:#}");
+        }
+    });
+    Ok(TailnetDeps {
+        ops: Arc::new(tailnet::SystemTailnet::new(t)),
+        snapshots,
+        hosts_file: tailnet::hosts_file_path(),
+    })
+}
+
 async fn run_daemon(config: &Path) -> anyhow::Result<()> {
     let cfg = Config::load(config)?;
     let creds = Credentials::load(&cfg.credentials_file)?;
@@ -535,6 +570,10 @@ async fn run_daemon(config: &Path) -> anyhow::Result<()> {
         .mail
         .as_ref()
         .map(|m| MailClient::new(&m.url, read_mail_token(&m.token_file)));
+    let tailnet = match &cfg.tailnet {
+        Some(t) => Some(tailnet_deps(t, tailnet::GATE_ADDR).await?),
+        None => None,
+    };
     let deps = Deps {
         zoho,
         notifier: Box::new(notify),
@@ -542,22 +581,7 @@ async fn run_daemon(config: &Path) -> anyhow::Result<()> {
         ticks,
         clock: Box::new(Local::now),
         mail,
-        tailnet: cfg.tailnet.as_ref().map(|t| {
-            let (snapshots, gate_view) = tokio::sync::watch::channel(None);
-            let dialer = gate::LocalApiDialer {
-                socket: t.socket_path(),
-            };
-            tokio::spawn(async move {
-                if let Err(e) = gate::serve(gate_view, dialer).await {
-                    eprintln!("{e:#}");
-                }
-            });
-            TailnetDeps {
-                ops: Arc::new(tailnet::SystemTailnet::new(t)),
-                snapshots,
-                hosts_file: tailnet::hosts_file_path(),
-            }
-        }),
+        tailnet,
     };
     daemon::run(cfg, deps, ipc::socket_path()).await
 }
@@ -621,5 +645,20 @@ mod tests {
             status_line(&v),
             "Remote In since 08:12 · Available · today 5:42/8:00 · week 23:12/40:00"
         );
+    }
+
+    #[tokio::test]
+    async fn a_taken_gate_address_stops_the_daemon() {
+        // something else on the gate's address would get all work traffic: refuse to run instead
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let t = crate::config::TailnetConfig {
+            unit: "u".into(),
+            socket: "/nonexistent.sock".into(),
+        };
+        let err = tailnet_deps(&t, &addr).await.err().expect("refused");
+        assert!(format!("{err:#}").contains(&addr), "{err:#}");
+        drop(taken);
+        assert!(tailnet_deps(&t, &addr).await.is_ok());
     }
 }

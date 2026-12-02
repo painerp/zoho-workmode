@@ -109,7 +109,9 @@ All work traffic goes through a SOCKS5 gate in the daemon on `127.0.0.1:1055`. I
 the work tailscaled is `Running` and the target is a work peer or a work Tailscale Service (short name, full
 `*.ts.net` name or tailnet IP), dialling its Tailscale IP (100.64.0.0/10, fd7a:115c:a1e0::/48 only) through the work
 tailscaled's LocalAPI (`/localapi/v0/dial`). Everything else is refused: never a fallback to the host (personal)
-network, also not when tailscaled itself answers "dial it yourself". The snapshot behind it is refreshed every 2 s.
+network, also not when tailscaled itself answers "dial it yourself". The snapshot behind it is refreshed every 2 s. Only
+`*.ts.net` names count. If `127.0.0.1:1055` is already taken, the daemon does not start (whatever holds it would get
+the work traffic).
 
 - SSH and git over SSH: in the system ssh config, `Match exec "workmode tailnet is-work %h"` with
   `ProxyCommand workmode tailnet nc %h %p`. `is-work` reads only `$XDG_STATE_HOME/workmode/work-hosts`

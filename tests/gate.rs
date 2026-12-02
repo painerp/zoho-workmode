@@ -197,6 +197,8 @@ async fn gate_concurrent_slow_dial_doesnt_block() {
 struct FakeOps {
     active: AtomicBool,
     work: Mutex<String>,
+    /// the system tailscaled's answer; `None` = the command fails
+    personal: Mutex<Option<String>>,
 }
 
 impl TailnetOps for FakeOps {
@@ -216,7 +218,13 @@ impl TailnetOps for FakeOps {
         Box::pin(async { Ok(self.work.lock().unwrap().clone()) })
     }
     fn personal_status(&self) -> OpFut<'_, String> {
-        Box::pin(async { Ok(PERSONAL.to_string()) })
+        Box::pin(async {
+            self.personal
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("tailscaled not running"))
+        })
     }
 }
 
@@ -225,6 +233,7 @@ async fn snapshot_refresh_stops_forwarding_within_3s() {
     let ops = Arc::new(FakeOps {
         active: AtomicBool::new(true),
         work: Mutex::new(WORK.to_string()),
+        personal: Mutex::new(Some(PERSONAL.to_string())),
     });
     let dir = tempfile::tempdir().unwrap();
     let hosts = dir.path().join("work-hosts");
@@ -381,4 +390,49 @@ async fn nc_client_through_the_gate() {
         .await
         .expect_err("refused");
     assert!(err.to_string().contains("not a work host"), "{err}");
+}
+
+/// The personal-wins SSH rule must not fail open while the system tailscaled restarts or is stopped.
+#[tokio::test]
+async fn personal_set_survives_a_personal_outage() {
+    let ops = Arc::new(FakeOps {
+        active: AtomicBool::new(true),
+        work: Mutex::new(WORK.to_string()),
+        personal: Mutex::new(Some(PERSONAL.to_string())),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let hosts = dir.path().join("work-hosts");
+    let (tx, mut rx) = watch::channel(None);
+    tokio::spawn(tailnet::snapshot_task(ops.clone(), tx, hosts.clone()));
+    rx.changed().await.unwrap();
+    assert!(!tailnet::hosts_file_is_work(&hosts, "nas"));
+    let without_db1 = WORK
+        .replace("\"nodekey:aa02\"", "\"gone\"")
+        .replace("db1.tail1234", "db2.tail1234");
+    let stopped = PERSONAL
+        .replace("\"Running\"", "\"Stopped\"")
+        .replace("nas.tail9999", "x.tail9999");
+    for personal in [None, Some(stopped), Some("not json".to_string())] {
+        *ops.personal.lock().unwrap() = personal;
+        // a work-side change forces a new snapshot and a rewrite
+        let next = if ops.work.lock().unwrap().contains("db1.tail1234") {
+            without_db1.clone()
+        } else {
+            WORK.to_string()
+        };
+        *ops.work.lock().unwrap() = next;
+        tokio::time::timeout(Duration::from_secs(3), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rx.borrow().as_ref().unwrap().backend,
+            "Running",
+            "the work snapshot stays usable"
+        );
+        assert!(
+            !tailnet::hosts_file_is_work(&hosts, "nas"),
+            "nas became work while the personal side was down"
+        );
+    }
 }

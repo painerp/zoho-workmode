@@ -62,6 +62,10 @@ pub fn prepare_profile(profile: &Path, work_names: Option<&[String]>) -> io::Res
                 serde_json::json!(format!("file://{}", pac.display())).to_string(),
             );
             prefs += &pref("dom.security.https_only_mode", "false".into());
+            // Firefox prefetches DNS through the system resolver until the first proxied request: no work names there
+            prefs += &pref("network.dns.disablePrefetch", "true".into());
+            prefs += &pref("network.dns.disablePrefetchFromHTTPS", "true".into());
+            prefs += &pref("network.prefetch-next", "false".into());
             let safe = |n: &&String| {
                 !n.is_empty()
                     && n.chars()
@@ -71,17 +75,21 @@ pub fn prepare_profile(profile: &Path, work_names: Option<&[String]>) -> io::Res
                 prefs += &pref(&format!("browser.fixup.domainwhitelist.{n}"), "true".into());
             }
         }
-        None => prefs += &pref("network.proxy.type", "0".into()),
+        None => {
+            prefs += &pref("network.proxy.type", "0".into());
+            // back to LibreWolf's default once the work tailnet is gone
+            prefs += &pref("dom.security.https_only_mode", "true".into());
+        }
     }
     tailnet::write_atomic(&profile.join("user.js"), prefs.as_bytes())?;
     Ok(!profile.join("prefs.js").exists())
 }
 
-/// The work short names for the whitelist when the work tailnet is configured (from the work-hosts file).
+/// The work short names for the whitelist when the work tailnet is configured (from the work-names file).
 fn work_names(cfg: &Config) -> Option<Vec<String>> {
     cfg.tailnet
         .as_ref()
-        .map(|_| tailnet::hosts_file_short_names(&tailnet::hosts_file_path()))
+        .map(|_| tailnet::read_names_file(&tailnet::names_file_path(&tailnet::hosts_file_path())))
 }
 
 /// Its own transient unit, so the browser survives a daemon restart.
@@ -448,6 +456,10 @@ mod tests {
             r#"user_pref("dom.security.https_only_mode", false);"#.to_string(),
             r#"user_pref("browser.fixup.domainwhitelist.build", true);"#.to_string(),
             r#"user_pref("browser.fixup.domainwhitelist.git", true);"#.to_string(),
+            // no prefetch through the system resolver before the first proxied request
+            r#"user_pref("network.dns.disablePrefetch", true);"#.to_string(),
+            r#"user_pref("network.dns.disablePrefetchFromHTTPS", true);"#.to_string(),
+            r#"user_pref("network.prefetch-next", false);"#.to_string(),
         ] {
             assert!(js.contains(&line), "missing {line} in\n{js}");
         }
@@ -464,6 +476,11 @@ mod tests {
         let js = std::fs::read_to_string(d.path().join("user.js")).unwrap();
         assert!(
             js.contains(r#"user_pref("network.proxy.type", 0);"#),
+            "{js}"
+        );
+        // HTTPS-Only back on (LibreWolf's default) once the work tailnet is gone
+        assert!(
+            js.contains(r#"user_pref("dom.security.https_only_mode", true);"#),
             "{js}"
         );
         assert!(

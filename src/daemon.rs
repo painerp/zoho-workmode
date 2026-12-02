@@ -61,16 +61,22 @@ pub struct TailnetDeps {
 
 /// Messages from the daemon's own background tasks.
 enum Internal {
-    /// a start (with shields-up) or stop finished
-    TailnetDone { on: bool, error: Option<ErrorInfo> },
-    /// `start` waited for the work tailnet (Running or the timeout)
-    OpenBrowser,
+    /// a start (with shields-up) or stop finished; `seq` = which wish
+    TailnetDone {
+        seq: u64,
+        on: bool,
+        error: Option<ErrorInfo>,
+    },
+    /// `start` waited for the work tailnet (Running or the timeout); `generation` = which wait
+    OpenBrowser { generation: u64 },
 }
 
 struct TailnetCtl {
     ops: Arc<dyn TailnetOps>,
     snapshots: watch::Sender<Option<Snapshot>>,
-    wants: mpsc::UnboundedSender<bool>,
+    wants: mpsc::UnboundedSender<(u64, bool)>,
+    /// the latest wish's number: only its result may touch the state
+    seq: u64,
     /// the checked-in state the tailnet last followed; `None` before the first `me`
     seen: Option<bool>,
 }
@@ -78,10 +84,10 @@ struct TailnetCtl {
 /// Starts and stops one at a time, in order, so the loop never waits on systemctl.
 async fn tailnet_control(
     ops: Arc<dyn TailnetOps>,
-    mut wants: mpsc::UnboundedReceiver<bool>,
+    mut wants: mpsc::UnboundedReceiver<(u64, bool)>,
     events: mpsc::UnboundedSender<Internal>,
 ) {
-    while let Some(on) = wants.recv().await {
+    while let Some((seq, on)) = wants.recv().await {
         let r = if on {
             start_shielded(&*ops).await
         } else {
@@ -94,20 +100,21 @@ async fn tailnet_control(
         if let Some(e) = &error {
             eprintln!("tailnet: {}", e.message);
         }
-        _ = events.send(Internal::TailnetDone { on, error });
+        _ = events.send(Internal::TailnetDone { seq, on, error });
     }
 }
 
 /// Start, then shields-up (no inbound connections) once the LocalAPI answers; without the shield, stop again.
 async fn start_shielded(ops: &dyn TailnetOps) -> anyhow::Result<()> {
     ops.start().await?;
+    let (tries, pause) = ops.shield_retry();
     let mut last = None;
-    for _ in 0..20 {
+    for _ in 0..tries {
         match ops.shields_up().await {
             Ok(()) => return Ok(()),
             Err(e) => last = Some(e),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(pause).await;
     }
     _ = ops.stop().await;
     Err(last
@@ -180,6 +187,7 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
             ops: t.ops,
             snapshots: t.snapshots,
             wants,
+            seq: 0,
             seen: None,
         });
         d.state.tailnet = Some(TailnetState {
@@ -329,6 +337,8 @@ struct Daemon {
     mail_latch: ErrorLatch,
     tailnet: Option<TailnetCtl>,
     internal: Option<mpsc::UnboundedSender<Internal>>,
+    /// bumped by every browser wait and every stop/close: a wait that is no longer the latest opens nothing
+    browser_wait: u64,
 }
 
 impl Daemon {
@@ -393,6 +403,7 @@ impl Daemon {
             mail_latch: ErrorLatch::default(),
             tailnet: None,
             internal: None,
+            browser_wait: 0,
         }
     }
 
@@ -732,7 +743,10 @@ impl Daemon {
                 let r = match (action.as_str(), url.as_deref()) {
                     ("open", None) => self.browser.open().await,
                     ("focus", None) => self.browser.focus().await,
-                    ("close", None) => self.browser.close().await,
+                    ("close", None) => {
+                        self.browser_wait += 1;
+                        self.browser.close().await
+                    }
                     // the url ends up in the browser's argv: no flags, no local files
                     ("open_url", Some(u))
                         if u.starts_with("https://") || u.starts_with("http://") =>
@@ -843,8 +857,9 @@ impl Daemon {
     }
 
     fn set_tailnet(&mut self, on: bool, manual: bool) {
-        let Some(t) = &self.tailnet else { return };
-        _ = t.wants.send(on);
+        let Some(t) = &mut self.tailnet else { return };
+        t.seq += 1;
+        _ = t.wants.send((t.seq, on));
         if let Some(ts) = &mut self.state.tailnet {
             (ts.active, ts.manual, ts.error) = (on, manual, None);
         }
@@ -863,9 +878,10 @@ impl Daemon {
 
     async fn internal(&mut self, ev: Internal) {
         match ev {
-            Internal::TailnetDone { on, error } => {
-                if let Some(ts) = &mut self.state.tailnet
-                    && ts.active == on
+            Internal::TailnetDone { seq, on, error } => {
+                // a result for an older wish says nothing about the current one
+                if self.tailnet.as_ref().is_some_and(|t| t.seq == seq)
+                    && let Some(ts) = &mut self.state.tailnet
                 {
                     // a failed start leaves the switch off
                     if error.is_some() && on {
@@ -874,8 +890,10 @@ impl Daemon {
                     ts.error = error;
                 }
             }
-            Internal::OpenBrowser => {
-                if let Err(e) = self.browser.open().await {
+            Internal::OpenBrowser { generation } => {
+                if generation == self.browser_wait
+                    && let Err(e) = self.browser.open().await
+                {
                     eprintln!("work browser: {e:#}");
                 }
             }
@@ -885,7 +903,7 @@ impl Daemon {
 
     /// With the work tailnet, `start` opens the work browser from a background task once the tailnet is Running (or
     /// after `browser_wait`), so its first pages already go through the gate; the loop never waits.
-    fn open_browser_when_running(&self) -> bool {
+    fn open_browser_when_running(&mut self) -> bool {
         let (Some(t), Some(events)) = (&self.tailnet, &self.internal) else {
             return false;
         };
@@ -894,6 +912,8 @@ impl Daemon {
             t.ops.browser_wait(),
             events.clone(),
         );
+        self.browser_wait += 1;
+        let generation = self.browser_wait;
         tokio::spawn(async move {
             let running = async {
                 loop {
@@ -910,7 +930,7 @@ impl Daemon {
                 }
             };
             _ = tokio::time::timeout(wait, running).await;
-            _ = events.send(Internal::OpenBrowser);
+            _ = events.send(Internal::OpenBrowser { generation });
         });
         true
     }
@@ -929,6 +949,8 @@ impl Daemon {
         } else if start {
             self.browser.open().await
         } else {
+            // a browser wait from an earlier `start` must not reopen it
+            self.browser_wait += 1;
             self.browser.close().await
         };
         self.state.browser_running = self.browser.running();
