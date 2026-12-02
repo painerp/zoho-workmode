@@ -3,9 +3,14 @@
 use anyhow::Context;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
 
 macro_rules! gate_addr {
     () => {
@@ -193,6 +198,80 @@ impl Snapshot {
             .filter(|n| self.work_target(n).is_some())
             .cloned()
             .collect()
+    }
+}
+
+impl Snapshot {
+    /// The unit is active but its status is not readable yet.
+    pub fn starting() -> Snapshot {
+        Snapshot {
+            backend: "Starting".into(),
+            suffix: None,
+            targets: HashMap::new(),
+            short: BTreeSet::new(),
+            personal: HashSet::new(),
+        }
+    }
+}
+
+pub type OpFut<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
+
+/// The work tailscaled and the system one, injectable for tests.
+pub trait TailnetOps: Send + Sync {
+    fn start(&self) -> OpFut<'_, ()>;
+    fn stop(&self) -> OpFut<'_, ()>;
+    /// `tailscale --socket <sock> set --shields-up`: no inbound connections into this machine
+    fn shields_up(&self) -> OpFut<'_, ()>;
+    /// whether the unit runs
+    fn active(&self) -> OpFut<'_, bool>;
+    /// the work tailscaled's `status --json`
+    fn work_status(&self) -> OpFut<'_, String>;
+    /// the system (personal) tailscaled's `status --json`
+    fn personal_status(&self) -> OpFut<'_, String>;
+    fn poll_every(&self) -> Duration {
+        Duration::from_secs(2)
+    }
+    /// how long `start` waits for Running before opening the work browser anyway
+    fn browser_wait(&self) -> Duration {
+        Duration::from_secs(20)
+    }
+}
+
+/// `None` while the unit is not active; otherwise what its status says (`Starting` until it answers).
+pub async fn take_snapshot(ops: &dyn TailnetOps) -> Option<Snapshot> {
+    if !ops.active().await.unwrap_or(false) {
+        return None;
+    }
+    let Ok(work) = ops.work_status().await else {
+        return Some(Snapshot::starting());
+    };
+    let personal = ops.personal_status().await.ok();
+    Some(Snapshot::from_json(&work, personal.as_deref()).unwrap_or_else(|_| Snapshot::starting()))
+}
+
+/// Refreshes the snapshot every `poll_every` (local calls only), so the gate stops forwarding within one round
+/// after the work tailscaled stops; while Running it also keeps the work-hosts file current.
+pub async fn snapshot_task(
+    ops: Arc<dyn TailnetOps>,
+    tx: watch::Sender<Option<Snapshot>>,
+    hosts_file: PathBuf,
+) {
+    loop {
+        let snap = take_snapshot(&*ops).await;
+        let changed = tx.send_if_modified(|cur| {
+            let changed = *cur != snap;
+            if changed {
+                cur.clone_from(&snap);
+            }
+            changed
+        });
+        if changed
+            && let Some(s) = snap.as_ref().filter(|s| s.backend == "Running")
+            && let Err(e) = write_hosts_file(&hosts_file, s)
+        {
+            eprintln!("tailnet: writing {}: {e}", hosts_file.display());
+        }
+        tokio::time::sleep(ops.poll_every()).await;
     }
 }
 

@@ -2,6 +2,7 @@ pub mod browser;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod gate;
 pub mod hours;
 pub mod ipc;
 pub mod mail;
