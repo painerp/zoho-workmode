@@ -145,9 +145,26 @@ fn monday(h: u32, m: u32) -> DateTime<Local> {
     Local.with_ymd_and_hms(2026, 11, 30, h, m, 0).unwrap()
 }
 
+#[tokio::test]
+async fn a_scoped_mock_may_outlive_its_server() {
+    // tests declare `me` guards before the harness, so a guard drops after the server; meanwhile another test
+    // must not get that server and reset it (the guard then panics on its stale mock id)
+    let s = zoho_server().await;
+    let guard = mount_me(&s, ME_IN).await;
+    drop(s);
+    let _next = zoho_server().await;
+    drop(guard);
+}
+
+/// Every test gets its own server, never one from wiremock's pool: a pooled server goes back to the pool when the
+/// harness drops, another test resets it, and a scoped guard dropped after the harness panics on its stale mock.
+async fn own_server() -> MockServer {
+    MockServer::builder().start().await
+}
+
 /// Token, presence and attendance answer by default; `me` is up to each test.
 async fn zoho_server() -> MockServer {
-    let s = MockServer::start().await;
+    let s = own_server().await;
     Mock::given(method("POST"))
         .and(path("/oauth/v2/token"))
         .respond_with(body(TOKEN))
@@ -602,7 +619,7 @@ fn attendance_hits(reqs: &[wiremock::Request]) -> usize {
 
 #[tokio::test]
 async fn refresh_does_not_hammer_a_failing_login() {
-    let s = MockServer::start().await;
+    let s = own_server().await;
     Mock::given(method("POST"))
         .and(path("/oauth/v2/token"))
         .respond_with(body(r#"{"error":"invalid_client"}"#))
