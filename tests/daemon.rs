@@ -667,7 +667,7 @@ async fn presence_posts_the_code_with_the_configured_message() {
     Mock::given(method("POST"))
         .and(path("/api/v2/statuses"))
         .and(wiremock::matchers::body_json(
-            serde_json::json!({"code":"busy","message":"Bei der Arbeit"}),
+            serde_json::json!({"code":"busy","message":"Beschäftigt"}),
         ))
         .respond_with(body(include_str!("fixtures/status_posted.json")))
         .mount(&s)

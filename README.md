@@ -69,7 +69,7 @@ attendance_writes = false         # default false
 
 [presence_messages]               # optional; the text of each Cliq status, defaults below
 available = "Verfügbar"
-busy = "Bei der Arbeit"
+busy = "Beschäftigt"
 away = "Abwesend"
 dnd = "Nicht stören"
 invisible = "Unsichtbar"

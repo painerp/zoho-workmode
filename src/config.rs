@@ -126,7 +126,7 @@ fn weekday(s: &str) -> anyhow::Result<Weekday> {
 pub fn default_presence_messages() -> BTreeMap<String, String> {
     [
         ("available", "Verfügbar"),
-        ("busy", "Bei der Arbeit"),
+        ("busy", "Beschäftigt"),
         ("away", "Abwesend"),
         ("dnd", "Nicht stören"),
         ("invisible", "Unsichtbar"),
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(c.browser, "librewolf");
         assert!(!c.attendance_writes);
         assert_eq!(c.presence_messages.len(), 5);
-        assert_eq!(c.presence_messages["busy"], "Bei der Arbeit");
+        assert_eq!(c.presence_messages["busy"], "Beschäftigt");
         assert_eq!(c.presence_messages["dnd"], "Nicht stören");
         assert_eq!(c.profile_dir, PathBuf::from("/p"));
         assert_eq!(c.credentials_file, PathBuf::from("/c"));
@@ -282,10 +282,10 @@ mod tests {
     #[test]
     fn config_presence_messages_override_defaults() {
         let f = write_tmp(
-            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[presence_messages]\nbusy=\"Beschäftigt\"",
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[presence_messages]\nbusy=\"Im Meeting\"",
         );
         let c = Config::load(f.path()).unwrap();
-        assert_eq!(c.presence_messages["busy"], "Beschäftigt");
+        assert_eq!(c.presence_messages["busy"], "Im Meeting");
         assert_eq!(c.presence_messages["available"], "Verfügbar");
     }
 
