@@ -1,6 +1,6 @@
 use crate::browser;
 use crate::config::{Config, Credentials};
-use crate::daemon::{self, BoxFut, BrowserOps, Deps, TailnetDeps, Tick};
+use crate::daemon::{self, BoxFut, BrowserOps, Deps, TailnetDeps, Tick, UnitOps};
 use crate::gate;
 use crate::ipc::{self, Request};
 use crate::mail::MailClient;
@@ -440,6 +440,18 @@ async fn raw(what: RawWhat, dates: &[NaiveDate], config: &Path) -> anyhow::Resul
     Ok(())
 }
 
+/// `systemctl --user start|stop` (start is a no-op for a running unit).
+struct SystemUnits;
+
+impl UnitOps for SystemUnits {
+    fn start<'a>(&'a self, unit: &'a str) -> BoxFut<'a> {
+        Box::pin(async move { tailnet::run_ok("systemctl", &["--user", "start", unit]).await })
+    }
+    fn stop<'a>(&'a self, unit: &'a str) -> BoxFut<'a> {
+        Box::pin(async move { tailnet::run_ok("systemctl", &["--user", "stop", unit]).await })
+    }
+}
+
 struct WorkBrowser(Config);
 
 impl BrowserOps for WorkBrowser {
@@ -582,6 +594,7 @@ async fn run_daemon(config: &Path) -> anyhow::Result<()> {
         clock: Box::new(Local::now),
         mail,
         tailnet,
+        units: Arc::new(SystemUnits),
     };
     daemon::run(cfg, deps, ipc::socket_path()).await
 }

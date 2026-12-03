@@ -216,6 +216,7 @@ pub fn error_notice(e: &ErrorInfo) -> Notice {
         "rate_limited" => "Work mode: rate limited",
         "checkin_not_allowed" => "Work mode: check-in not allowed",
         "network" => "Work mode: Zoho unreachable",
+        "units" => "Work mode: work units failed",
         _ => "Work mode: Zoho error",
     };
     notice(title, e.message.clone())

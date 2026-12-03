@@ -67,6 +67,8 @@ browser = "librewolf"             # default "librewolf"
 credentials_file = "/run/agenix/workmode-credentials"
 attendance_writes = false         # default false
 
+work_units = ["bitwarden-work.service"]   # optional, default []; see below
+
 [presence_messages]               # optional; the text of each Cliq status, defaults below
 available = "Verfügbar"
 busy = "Beschäftigt"
@@ -124,6 +126,12 @@ the work traffic).
   `browser.fixup.domainwhitelist.<name>` for the known work short names. With the work tailnet configured, `start`
   opens the work browser once the work tailnet is `Running` (at most 20 s later). Without `[tailnet]` the profile's
   proxy is reset.
+
+`work_units` (systemd user units, e.g. a second Bitwarden Desktop for the work SSH agent) are started with
+`systemctl --user start` on every check-in, wherever it is seen first (`start`, the phone, or the first poll after
+the daemon's own start), and stopped by `stop` only once today's hours reached the daily target, like the work
+browser, and only when the check-out went through: after a lunch-break check-out they keep running. A failure notifies once (error kind `units`) and blocks
+nothing.
 
 `presence <code>` sends one `POST /api/v2/statuses` with the code and `presence_messages[code]`: that sets both
 Cliq's light and the text, and Zoho reuses the saved status with that text (`PUT statuses/{id}/set` would switch only

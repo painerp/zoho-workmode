@@ -321,7 +321,7 @@ async fn run(cmd: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
         .with_context(|| format!("running {cmd}"))
 }
 
-async fn run_ok(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
+pub(crate) async fn run_ok(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
     let out = run(cmd, args).await?;
     anyhow::ensure!(
         out.status.success(),

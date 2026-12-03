@@ -39,6 +39,12 @@ pub trait BrowserOps {
     fn open_url<'a>(&'a self, url: &'a str) -> BoxFut<'a>;
 }
 
+/// The `work_units` (production: `systemctl --user start|stop`).
+pub trait UnitOps: Send + Sync {
+    fn start<'a>(&'a self, unit: &'a str) -> BoxFut<'a>;
+    fn stop<'a>(&'a self, unit: &'a str) -> BoxFut<'a>;
+}
+
 /// Everything the loop talks to, injectable so tests run without LibreWolf, D-Bus or real time.
 pub struct Deps {
     pub zoho: ZohoClient,
@@ -50,6 +56,8 @@ pub struct Deps {
     pub mail: Option<MailClient>,
     /// `None` without a `[tailnet]` table
     pub tailnet: Option<TailnetDeps>,
+    /// used only with a non-empty `work_units`
+    pub units: Arc<dyn UnitOps>,
 }
 
 /// The work tailnet's side of the daemon; the gate itself runs outside (it reads the same snapshots).
@@ -69,6 +77,8 @@ enum Internal {
     },
     /// `start` waited for the work tailnet (Running or the timeout); `generation` = which wait
     OpenBrowser { generation: u64 },
+    /// the work units were started or stopped; `error` names the ones that failed
+    UnitsDone { error: Option<ErrorInfo> },
 }
 
 struct TailnetCtl {
@@ -77,8 +87,37 @@ struct TailnetCtl {
     wants: mpsc::UnboundedSender<(u64, bool)>,
     /// the latest wish's number: only its result may touch the state
     seq: u64,
-    /// the checked-in state the tailnet last followed; `None` before the first `me`
-    seen: Option<bool>,
+}
+
+/// Starts (`true`) or stops every work unit, one wish after the other, so the loop never waits on systemctl.
+async fn units_control(
+    ops: Arc<dyn UnitOps>,
+    units: Vec<String>,
+    mut wants: mpsc::UnboundedReceiver<bool>,
+    events: mpsc::UnboundedSender<Internal>,
+) {
+    while let Some(start) = wants.recv().await {
+        let mut failed = vec![];
+        for unit in &units {
+            let r = if start {
+                ops.start(unit).await
+            } else {
+                ops.stop(unit).await
+            };
+            if let Err(e) = r {
+                failed.push(format!("{unit}: {e:#}"));
+            }
+        }
+        let error = (!failed.is_empty()).then(|| ErrorInfo {
+            kind: "units".into(),
+            message: format!(
+                "{} failed: {}",
+                if start { "starting" } else { "stopping" },
+                failed.join("; ")
+            ),
+        });
+        _ = events.send(Internal::UnitsDone { error });
+    }
 }
 
 /// Starts and stops one at a time, in order, so the loop never waits on systemctl.
@@ -164,6 +203,7 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
         clock,
         mail,
         tailnet,
+        units,
     } = deps;
     let mut d = Daemon::new(cfg, zoho, notifier, browser, clock, lines);
     d.mail = mail;
@@ -187,7 +227,6 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
             snapshots: t.snapshots,
             wants,
             seq: 0,
-            seen: None,
         });
         d.state.tailnet = Some(TailnetState {
             active: false,
@@ -195,6 +234,12 @@ pub async fn run(cfg: Config, deps: Deps, socket: PathBuf) -> anyhow::Result<()>
             manual: false,
             error: None,
         });
+    }
+    if !d.cfg.work_units.is_empty() {
+        let (wants, wants_rx) = mpsc::unbounded_channel();
+        let list = d.cfg.work_units.clone();
+        tokio::spawn(units_control(units, list, wants_rx, internal_tx.clone()));
+        d.units = Some(wants);
     }
     d.internal = Some(internal_tx);
     d.poll().await;
@@ -335,6 +380,10 @@ struct Daemon {
     /// mail errors have their own latch: a Zoho outage must not hide an expired mailflow token, nor the reverse
     mail_latch: ErrorLatch,
     tailnet: Option<TailnetCtl>,
+    /// wishes for the work units' worker; `None` without `work_units`
+    units: Option<mpsc::UnboundedSender<bool>>,
+    /// the checked-in state the tailnet and the work units last followed; `None` before the first `me`
+    seen_checked_in: Option<bool>,
     internal: Option<mpsc::UnboundedSender<Internal>>,
     /// bumped by every browser wait and every stop/close: a wait that is no longer the latest opens nothing
     browser_wait: u64,
@@ -403,6 +452,8 @@ impl Daemon {
             tailnet: None,
             internal: None,
             browser_wait: 0,
+            units: None,
+            seen_checked_in: None,
         }
     }
 
@@ -529,12 +580,12 @@ impl Daemon {
         self.me_seen = true;
         // every check-in/check-out, wherever it is seen first (a poll, `start`, the first `me` after a start)
         let checked_in = self.state.checked_in;
-        if self
-            .tailnet
-            .as_mut()
-            .is_some_and(|t| t.seen.replace(checked_in) != Some(checked_in))
-        {
+        if self.seen_checked_in.replace(checked_in) != Some(checked_in) {
             self.set_tailnet(checked_in, false);
+            // stopped only by the check-out rule in `start_stop`
+            if checked_in {
+                self.set_units(true);
+            }
         }
         if self
             .last_write
@@ -855,6 +906,12 @@ impl Daemon {
         r.map(|()| true).map_err(|e| self.command_error(&e))
     }
 
+    fn set_units(&self, start: bool) {
+        if let Some(wants) = &self.units {
+            _ = wants.send(start);
+        }
+    }
+
     fn set_tailnet(&mut self, on: bool, manual: bool) {
         let Some(t) = &mut self.tailnet else { return };
         t.seq += 1;
@@ -894,6 +951,19 @@ impl Daemon {
                     && let Err(e) = self.browser.open().await
                 {
                     eprintln!("work browser: {e:#}");
+                }
+            }
+            Internal::UnitsDone { error } => {
+                self.errors.retain(|(s, _)| *s != "units");
+                match error {
+                    Some(info) => {
+                        eprintln!("units: {}", info.message);
+                        if let Some(n) = self.latch.on_error("units", &info) {
+                            (self.notifier)(n);
+                        }
+                        self.errors.push(("units", info));
+                    }
+                    None => self.latch.on_success("units"),
                 }
             }
         }
@@ -953,6 +1023,10 @@ impl Daemon {
         } else {
             // a browser wait from an earlier `start` must not reopen it
             self.browser_wait += 1;
+            // only after a check-out that happened (or Zoho already had): still checked in, nothing would restart them
+            if close && written.is_ok() {
+                self.set_units(false);
+            }
             if close {
                 self.browser.close().await
             } else {

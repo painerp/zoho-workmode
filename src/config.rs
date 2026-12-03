@@ -23,6 +23,8 @@ pub struct Config {
     pub mail: Option<MailConfig>,
     /// the work tailnet; `None` = off (no gate)
     pub tailnet: Option<TailnetConfig>,
+    /// systemd user units started on every check-in, stopped at a check-out once the daily target is reached
+    pub work_units: Vec<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -82,6 +84,8 @@ struct RawConfig {
     mail: Option<MailConfig>,
     #[serde(default)]
     tailnet: Option<TailnetConfig>,
+    #[serde(default)]
+    work_units: Vec<String>,
 }
 
 fn d_region() -> String {
@@ -173,6 +177,7 @@ impl Config {
             presence_messages: presence_messages(r.presence_messages)?,
             mail: r.mail,
             tailnet: r.tailnet,
+            work_units: r.work_units,
         })
     }
 }
@@ -223,6 +228,7 @@ pub(crate) fn test_config() -> Config {
         presence_messages: default_presence_messages(),
         mail: None,
         tailnet: None,
+        work_units: vec![],
     }
 }
 
@@ -327,6 +333,19 @@ mod tests {
             "profile_dir=\"/p\"\ncredentials_file=\"/c\"\n[mail]\nurl=\"u\"\ntoken_file=\"/t\"",
         );
         assert!(Config::load(f.path()).is_err());
+    }
+
+    #[test]
+    fn config_work_units_default_empty() {
+        let f = write_tmp("profile_dir=\"/p\"\ncredentials_file=\"/c\"");
+        assert!(Config::load(f.path()).unwrap().work_units.is_empty());
+        let f = write_tmp(
+            "profile_dir=\"/p\"\ncredentials_file=\"/c\"\nwork_units = [\"bitwarden-work.service\"]",
+        );
+        assert_eq!(
+            Config::load(f.path()).unwrap().work_units,
+            ["bitwarden-work.service"]
+        );
     }
 
     #[test]

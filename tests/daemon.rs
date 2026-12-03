@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockGuard, MockServer, ResponseTemplate};
 use workmode::config::{Config, Credentials};
-use workmode::daemon::{self, BoxFut, BrowserOps, Deps, Tick};
+use workmode::daemon::{self, BoxFut, BrowserOps, Deps, Tick, UnitOps};
 use workmode::ipc::{self, Request};
 use workmode::mail::MailClient;
 use workmode::state::Notice;
@@ -71,7 +71,40 @@ impl BrowserOps for Browser {
     }
 }
 
+/// Records `start <unit>` / `stop <unit>`; with `fail`, every call fails like a missing unit.
+#[derive(Default)]
+struct FakeUnits {
+    calls: Mutex<Vec<String>>,
+    fail: AtomicBool,
+}
+
+impl FakeUnits {
+    fn call<'a>(&'a self, what: &str, unit: &'a str) -> BoxFut<'a> {
+        self.calls.lock().unwrap().push(format!("{what} {unit}"));
+        let fail = self.fail.load(SeqCst);
+        Box::pin(async move {
+            anyhow::ensure!(!fail, "Unit {unit} not found.");
+            Ok(())
+        })
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+struct Units(Arc<FakeUnits>);
+
+impl UnitOps for Units {
+    fn start<'a>(&'a self, unit: &'a str) -> BoxFut<'a> {
+        self.0.call("start", unit)
+    }
+    fn stop<'a>(&'a self, unit: &'a str) -> BoxFut<'a> {
+        self.0.call("stop", unit)
+    }
+}
+
 struct Harness {
+    units: Arc<FakeUnits>,
     server: MockServer,
     socket: PathBuf,
     _dir: tempfile::TempDir,
@@ -104,6 +137,7 @@ fn config(writes: bool) -> Config {
         presence_messages: workmode::config::default_presence_messages(),
         mail: None,
         tailnet: None,
+        work_units: vec![],
     }
 }
 
@@ -174,6 +208,7 @@ fn deps(server: &MockServer, cfg: &Config, h: Option<&Harness>) -> (Deps, mpsc::
     let (tx, rx) = mpsc::channel(16);
     let notices = h.map_or_else(Default::default, |h| h.notices.clone());
     let browser = h.map_or_else(Default::default, |h| h.browser.clone());
+    let units = h.map_or_else(Default::default, |h| h.units.clone());
     let clock = h.map_or_else(|| Arc::new(Mutex::new(monday(10, 0))), |h| h.clock.clone());
     let deps = Deps {
         zoho,
@@ -186,6 +221,7 @@ fn deps(server: &MockServer, cfg: &Config, h: Option<&Harness>) -> (Deps, mpsc::
             .as_ref()
             .map(|m| MailClient::new(&m.url, "mfat_test".into())),
         tailnet: None,
+        units: Arc::new(Units(units)),
     };
     (deps, tx)
 }
@@ -212,6 +248,7 @@ async fn start_with(
 ) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness {
+        units: Default::default(),
         server,
         socket: dir.path().join("workmode.sock"),
         _dir: dir,
@@ -1794,4 +1831,163 @@ async fn stop_below_the_target_still_stops_the_tailnet() {
         t.calls() == ["start", "shields_up", "stop"]
     })
     .await;
+}
+
+const UNITS: [&str; 2] = ["work-a.service", "work-b.service"];
+
+fn units_config() -> Config {
+    Config {
+        work_units: UNITS.map(String::from).to_vec(),
+        ..config(true)
+    }
+}
+
+fn unit_calls(what: &str) -> Vec<String> {
+    UNITS.iter().map(|u| format!("{what} {u}")).collect()
+}
+
+#[tokio::test]
+async fn units_start_on_checkin_transition() {
+    let s = zoho_server().await;
+    let me = mount_me(&s, ME_OUT).await;
+    let h = start(s, units_config(), monday(10, 0)).await;
+    h.status().await;
+    // out at daemon start: nothing to start, and no stop either (that is the check-out rule's)
+    assert!(h.units.calls().is_empty(), "{:?}", h.units.calls());
+    drop(me);
+    let _me = mount_me(&h.server, ME_IN).await;
+    assert_eq!(h.call(Request::Start).await["ok"], true);
+    eventually("units started", || h.units.calls() == unit_calls("start")).await;
+}
+
+#[tokio::test]
+async fn units_start_on_phone_checkin() {
+    let s = zoho_server().await;
+    let me = mount_me(&s, ME_OUT).await;
+    let h = start(s, units_config(), monday(10, 0)).await;
+    h.status().await;
+    drop(me);
+    let _me = mount_me(&h.server, ME_IN).await;
+    // no `start` request: the poll sees the check-in from the phone
+    h.tick(Tick::Poll).await;
+    eventually("units started", || h.units.calls() == unit_calls("start")).await;
+}
+
+#[tokio::test]
+async fn units_start_on_first_known_checkin_after_daemon_start() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    let h = start(s, units_config(), monday(10, 0)).await;
+    eventually("units started", || h.units.calls() == unit_calls("start")).await;
+    // still checked in: no second start
+    h.tick(Tick::Poll).await;
+    h.tick(Tick::Poll).await;
+    h.status().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.units.calls(), unit_calls("start"));
+}
+
+#[tokio::test]
+async fn units_stop_at_checkout_at_or_above_target() {
+    for worked in [8 * 3600, 8 * 3600 + 60] {
+        let (h, _me) = stop_after(worked, units_config(), None).await;
+        let all = [unit_calls("start"), unit_calls("stop")].concat();
+        eventually("units stopped", || h.units.calls() == all).await;
+    }
+}
+
+#[tokio::test]
+async fn units_keep_running_below_target() {
+    let t = fake_tailnet("Running", Duration::from_secs(20));
+    let (h, me) = stop_after(3600, units_config(), Some(t.clone())).await;
+    drop(me);
+    let _me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    eventually("tailnet stopped", || {
+        t.calls() == ["start", "shields_up", "stop"]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.units.calls(),
+        unit_calls("start"),
+        "a lunch break stopped the units"
+    );
+}
+
+#[tokio::test]
+async fn units_stop_on_non_workday() {
+    let cfg = Config {
+        workdays: vec![],
+        ..units_config()
+    };
+    let (h, _me) = stop_after(60, cfg, None).await;
+    let all = [unit_calls("start"), unit_calls("stop")].concat();
+    eventually("units stopped", || h.units.calls() == all).await;
+}
+
+#[tokio::test]
+async fn units_start_failure_notifies_once_and_checkin_proceeds() {
+    let s = zoho_server().await;
+    let me = mount_me(&s, ME_OUT).await;
+    let h = start(s, units_config(), monday(10, 0)).await;
+    h.units.fail.store(true, SeqCst);
+    let r = h.call(Request::Start).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.hits("PUT", "/api/v2/me/checkin").await, 1);
+    assert_eq!(h.browser.opens.load(SeqCst), 1);
+    drop(me);
+    let me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    eventually("start tried", || h.units.calls() == unit_calls("start")).await;
+    let units_notices = || {
+        h.notice_titles()
+            .into_iter()
+            .filter(|t| t == "Work mode: work units failed")
+            .count()
+    };
+    eventually("one notice", || units_notices() == 1).await;
+    let st = h.status().await;
+    assert_eq!(st["checked_in"], true);
+    assert_eq!(st["error"]["kind"], "units", "{st}");
+    // the next check-in fails the same way: no second notice
+    drop(me);
+    let me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    // a status reply comes after the queued tick: the out-poll is done before `me` changes again
+    assert_eq!(h.status().await["checked_in"], false);
+    drop(me);
+    let _me = mount_me(&h.server, ME_IN).await;
+    h.tick(Tick::Poll).await;
+    let twice = [unit_calls("start"), unit_calls("start")].concat();
+    eventually("second start tried", || h.units.calls() == twice).await;
+    h.status().await;
+    assert_eq!(units_notices(), 1);
+}
+
+#[tokio::test]
+async fn units_empty_means_no_systemctl_calls() {
+    let (h, _me) = stop_after(8 * 3600, config(true), None).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.units.calls().is_empty(), "{:?}", h.units.calls());
+}
+
+#[tokio::test]
+async fn units_stay_when_the_checkout_fails() {
+    // still checked in after a failed check-out: no transition would start them again
+    let s = zoho_server().await;
+    mount_entries(&s, serde_json::json!([])).await;
+    let _me = mount_me(&s, ME_IN).await;
+    let cfg = Config {
+        attendance_writes: false,
+        ..units_config()
+    };
+    let now = Local.timestamp_opt(1796107680 + 9 * 3600, 0).unwrap();
+    let h = start(s, cfg, now).await;
+    eventually("units started", || h.units.calls() == unit_calls("start")).await;
+    let r = h.call(Request::Stop).await;
+    assert_eq!(r["ok"], false, "{r}");
+    h.status().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.units.calls(), unit_calls("start"));
 }
