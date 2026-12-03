@@ -38,7 +38,6 @@ pub enum Endpoint {
     Checkout,
     StatusCurrent,
     Statuses,
-    StatusSet,
     Attendance,
     /// People's attendance report (past days of the week)
     Report,
@@ -173,14 +172,6 @@ fn as_bool(v: Option<&Value>) -> Option<bool> {
             "0" | "false" | "out" => Some(false),
             _ => None,
         },
-        _ => None,
-    }
-}
-
-fn id_of(v: &Value) -> Option<String> {
-    match v.get("id")? {
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
 }
@@ -666,7 +657,8 @@ impl ZohoClient {
         })
     }
 
-    /// Sets the saved status whose text is `message` (saved statuses carry no code), creating it once if missing.
+    /// One POST sets both Cliq's light (`code`) and the text; Zoho answers with the saved status of that text, so
+    /// nothing is duplicated. (`PUT statuses/{id}/set` would switch only the text.)
     pub async fn set_presence(&mut self, code: &str, message: &str) -> Result<(), ZohoError> {
         if !PRESENCE_CODES.contains(&code) {
             return Err(ZohoError::Api(format!(
@@ -674,35 +666,16 @@ impl ZohoClient {
                 PRESENCE_CODES.join(", ")
             )));
         }
-        let list = self.raw_get(Endpoint::Statuses).await?;
-        let saved = data(&list)
-            .as_array()
-            .and_then(|a| {
-                a.iter()
-                    .find(|s| s.get("message").and_then(Value::as_str) == Some(message))
-            })
-            .and_then(id_of);
-        let id = match saved {
-            Some(id) => id,
-            None => {
-                let url = format!("{}/api/v2/statuses", self.bases.cliq);
-                let created = self
-                    .call(
-                        Endpoint::Statuses,
-                        Method::POST,
-                        url,
-                        &[],
-                        Some(json!({"code": code, "message": message})),
-                    )
-                    .await?;
-                id_of(data(&created))
-                    .ok_or_else(|| ZohoError::Api("created status has no id".into()))?
-            }
-        };
-        let url = format!("{}/api/v2/statuses/{id}/set", self.bases.cliq);
-        self.call(Endpoint::StatusSet, Method::PUT, url, &[], None)
-            .await
-            .map(drop)
+        let url = format!("{}/api/v2/statuses", self.bases.cliq);
+        self.call(
+            Endpoint::Statuses,
+            Method::POST,
+            url,
+            &[],
+            Some(json!({"code": code, "message": message})),
+        )
+        .await
+        .map(drop)
     }
 
     /// Today's entries: closed pairs, the open one, and the last check-out. `totalHrs` is not used: whether it
@@ -744,8 +717,7 @@ mod tests {
 
     const ME_IN: &str = include_str!("../tests/fixtures/me_in.json");
     const ME_OUT: &str = include_str!("../tests/fixtures/me_out.json");
-    const STATUSES: &str = include_str!("../tests/fixtures/statuses.json");
-    const STATUS_CREATED: &str = include_str!("../tests/fixtures/status_created.json");
+    const STATUS_POSTED: &str = include_str!("../tests/fixtures/status_posted.json");
     const ATTENDANCE: &str = include_str!("../tests/fixtures/attendance_day.json");
     const USER_REPORT: &str = include_str!("../tests/fixtures/user_report.json");
     const TOKEN: &str = include_str!("../tests/fixtures/token.json");
@@ -928,56 +900,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_presence_uses_saved_status() {
+    async fn set_presence_is_one_post_of_code_and_message() {
+        // Zoho's answer to this POST (it returns the existing saved status, sets the light and the text)
         let s = server_with_token().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v2/statuses"))
-            .respond_with(body(STATUSES))
-            .mount(&s)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/api/v2/statuses/100000000000001/set"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&s)
-            .await;
         Mock::given(method("POST"))
             .and(path("/api/v2/statuses"))
-            .respond_with(body(STATUS_CREATED))
-            .expect(0)
-            .mount(&s)
-            .await;
-        client(&s, true)
-            .set_presence("busy", "Bei der Arbeit")
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn set_presence_creates_missing_status() {
-        let s = server_with_token().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v2/statuses"))
-            .respond_with(body(STATUSES))
-            .mount(&s)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statuses"))
-            .and(body_json(json!({"code":"dnd","message":"Nicht stören"})))
-            .respond_with(body(STATUS_CREATED))
-            .expect(1)
-            .mount(&s)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/api/v2/statuses/100000000000002/set"))
-            .respond_with(ResponseTemplate::new(204))
+            .and(body_json(json!({"code":"available","message":"Verfügbar"})))
+            .respond_with(body(STATUS_POSTED))
             .expect(1)
             .mount(&s)
             .await;
         client(&s, true)
-            .set_presence("dnd", "Nicht stören")
+            .set_presence("available", "Verfügbar")
             .await
             .unwrap();
+        let api: Vec<_> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path().starts_with("/api/"))
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        assert_eq!(api, ["POST /api/v2/statuses"]);
     }
 
     #[tokio::test]

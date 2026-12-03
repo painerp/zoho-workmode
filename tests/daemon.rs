@@ -23,7 +23,6 @@ const ATTENDANCE: &str = include_str!("fixtures/attendance_day.json");
 const ATTENDANCE_OPEN: &str = include_str!("fixtures/attendance_open.json");
 const TOKEN: &str = include_str!("fixtures/token.json");
 const USER_REPORT: &str = include_str!("fixtures/user_report.json");
-const STATUSES: &str = include_str!("fixtures/statuses.json");
 
 fn body(s: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(s, "application/json")
@@ -662,17 +661,15 @@ async fn repeated_start_sends_one_checkin() {
 }
 
 #[tokio::test]
-async fn presence_uses_the_configured_message() {
+async fn presence_posts_the_code_with_the_configured_message() {
     let s = zoho_server().await;
     let _me = mount_me(&s, ME_IN).await;
-    Mock::given(method("GET"))
+    Mock::given(method("POST"))
         .and(path("/api/v2/statuses"))
-        .respond_with(body(STATUSES))
-        .mount(&s)
-        .await;
-    Mock::given(method("PUT"))
-        .and(path("/api/v2/statuses/100000000000001/set"))
-        .respond_with(ResponseTemplate::new(204))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"code":"busy","message":"Bei der Arbeit"}),
+        ))
+        .respond_with(body(include_str!("fixtures/status_posted.json")))
         .mount(&s)
         .await;
     let h = start(s, config(true), monday(10, 0)).await;
@@ -682,12 +679,16 @@ async fn presence_uses_the_configured_message() {
         })
         .await;
     assert_eq!(r["ok"], true, "{r}");
-    // "busy" is the saved "Bei der Arbeit": set it, create nothing
-    assert_eq!(
-        h.hits("PUT", "/api/v2/statuses/100000000000001/set").await,
-        1
+    // one POST sets the light and the text; no lookup, no PUT …/set (that switches only the text)
+    assert_eq!(h.hits("POST", "/api/v2/statuses").await, 1);
+    assert_eq!(h.hits("GET", "/api/v2/statuses").await, 0);
+    let puts = h.server.received_requests().await.unwrap();
+    assert!(
+        !puts
+            .iter()
+            .any(|r| r.method.as_str() == "PUT" && r.url.path().starts_with("/api/v2/statuses/")),
+        "a PUT to statuses"
     );
-    assert_eq!(h.hits("POST", "/api/v2/statuses").await, 0);
 }
 
 async fn mount_entries(s: &MockServer, entries: Value) {
@@ -745,23 +746,45 @@ async fn cliq_session_runs_without_entries() {
 }
 
 #[tokio::test]
-async fn presence_change_is_judged_by_the_configured_text() {
+async fn presence_code_is_zohos_light_whatever_the_text() {
     let s = zoho_server().await;
     let _me = mount_me(&s, ME_IN).await;
     let h = start(s, config(true), monday(10, 0)).await;
     assert_eq!(h.status().await["presence"]["code"], "busy");
-    // Zoho keeps the code "busy" for the saved "Verfügbar", which Cliq shows as available
-    Mock::given(method("GET"))
+    // the user's green light with the text "Bei der Arbeit" (live: code available)
+    let _green = Mock::given(method("GET"))
         .and(path("/api/v2/statuses/current"))
-        .respond_with(body(r#"{"data":{"code":"busy","id":"100000000000032","message":"Verfügbar"},"type":"status_message"}"#))
+        .respond_with(body(r#"{"data":{"code":"available","id":"100000000000001","message":"Bei der Arbeit"},"type":"status_message"}"#))
         .with_priority(1)
-        .mount(&h.server)
+        .mount_as_scoped(&h.server)
         .await;
     h.tick(Tick::Poll).await;
     let st = h.status().await;
     assert_eq!(st["presence"]["code"], "available");
+    assert_eq!(st["presence"]["message"], "Bei der Arbeit");
+    let notices = h.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        (notices[0].title.as_str(), notices[0].body.as_str()),
+        ("Status changed elsewhere", "Bei der Arbeit")
+    );
+}
+
+#[tokio::test]
+async fn presence_red_light_with_the_available_text_stays_busy() {
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_IN).await;
+    // live: the red light with the text "Verfügbar" comes as busy
+    Mock::given(method("GET"))
+        .and(path("/api/v2/statuses/current"))
+        .respond_with(body(r#"{"data":{"code":"busy","id":"100000000000032","message":"Verfügbar"},"type":"status_message"}"#))
+        .with_priority(1)
+        .mount(&s)
+        .await;
+    let h = start(s, config(true), monday(10, 0)).await;
+    let st = h.status().await;
+    assert_eq!(st["presence"]["code"], "busy");
     assert_eq!(st["presence"]["message"], "Verfügbar");
-    assert_eq!(h.notice_titles(), vec!["Status changed elsewhere"]);
 }
 
 #[tokio::test]

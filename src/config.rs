@@ -17,7 +17,7 @@ pub struct Config {
     pub browser: String,
     pub credentials_file: PathBuf,
     pub attendance_writes: bool,
-    /// Cliq status text per presence code; saved statuses are matched by this text
+    /// Cliq status text per presence code, sent with the code by `presence <code>`
     pub presence_messages: BTreeMap<String, String>,
     /// unread work mail from mailflow; `None` = mail off
     pub mail: Option<MailConfig>,

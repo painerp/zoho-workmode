@@ -4,7 +4,7 @@ use crate::ipc::Request;
 use crate::mail::{LIST_LIMIT, MailClient};
 use crate::state::{
     ErrorInfo, ErrorLatch, Expected, MailState, Notice, State, TailnetState, error_info,
-    error_notice, mail_error_info, mail_error_notice, mail_notices, notices, with_configured_code,
+    error_notice, mail_error_info, mail_error_notice, mail_notices, notices,
 };
 use crate::tailnet::{self, Snapshot, TailnetOps};
 use crate::zoho::{AttendanceDay, Endpoint, MeInfo, PRESENCE_CODES, ZohoClient, ZohoError};
@@ -140,13 +140,12 @@ const MAIL_SEEN_MAX: usize = 1000;
 /// interval in Zoho People, and every changed interval emails the user's manager.
 const WRITE_GUARD_SECS: i64 = 600;
 
-const ENDPOINTS: [Endpoint; 9] = [
+const ENDPOINTS: [Endpoint; 8] = [
     Endpoint::Me,
     Endpoint::Checkin,
     Endpoint::Checkout,
     Endpoint::StatusCurrent,
     Endpoint::Statuses,
-    Endpoint::StatusSet,
     Endpoint::Attendance,
     Endpoint::Report,
     Endpoint::Token,
@@ -568,7 +567,7 @@ impl Daemon {
         }
         match self.zoho.presence().await {
             Ok(p) => {
-                self.state.presence = Some(with_configured_code(p, &self.cfg.presence_messages));
+                self.state.presence = Some(p);
                 self.ok("presence");
             }
             Err(e) => self.fail("presence", &e),
