@@ -129,9 +129,9 @@ the work traffic).
 
 `work_units` (systemd user units, e.g. a second Bitwarden Desktop for the work SSH agent) are started with
 `systemctl --user start` on every check-in, wherever it is seen first (`start`, the phone, or the first poll after
-the daemon's own start), and stopped by `stop` only once today's hours reached the daily target, like the work
-browser, and only when the check-out went through: after a lunch-break check-out they keep running. A failure notifies once (error kind `units`) and blocks
-nothing.
+the daemon's own start), and stopped at every check-out (`stop` or the phone) once today's hours reached the daily
+target, like the work browser: after a lunch-break check-out they keep running, and a refused check-out stops
+nothing. A failure notifies once (error kind `units`) and blocks nothing.
 
 `presence <code>` sends one `POST /api/v2/statuses` with the code and `presence_messages[code]`: that sets both
 Cliq's light and the text, and Zoho reuses the saved status with that text (`PUT statuses/{id}/set` would switch only
@@ -185,7 +185,7 @@ State:
 `presence` and `last_sync` may be `null` before the first successful poll. Times are epoch seconds;
 `last_checkout` is the latest check-out of today and the last 14 days (`null` if none). `daily_target_secs` is `0` on non-workdays. While checked in,
 `today_secs` and `week_secs` include the running session (counted from local midnight at most). `error` is
-`{"kind":K,"message":M}` with K one of `auth`, `rate_limited`, `checkin_not_allowed`, `network`, `api`.
+`{"kind":K,"message":M}` with K one of `auth`, `rate_limited`, `checkin_not_allowed`, `network`, `api`, `units`.
 `mail` is `null` without a `[mail]` table; `enabled` = `count || notify`; `unread` and `last_check` are `null`
 until the first successful poll; `mail.error` has the same shape and kinds (Zoho's `error` stays separate).
 `tailnet` is `null` without a `[tailnet]` table; `active` is the switch (what work mode or `tailnet on|off` wants,

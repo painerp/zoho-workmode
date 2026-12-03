@@ -580,11 +580,16 @@ impl Daemon {
         self.me_seen = true;
         // every check-in/check-out, wherever it is seen first (a poll, `start`, the first `me` after a start)
         let checked_in = self.state.checked_in;
-        if self.seen_checked_in.replace(checked_in) != Some(checked_in) {
+        let before = self.seen_checked_in.replace(checked_in);
+        if before != Some(checked_in) {
             self.set_tailnet(checked_in, false);
-            // stopped only by the check-out rule in `start_stop`
+            let hours = &self.state.hours;
             if checked_in {
                 self.set_units(true);
+            } else if before == Some(true) && hours.today_secs >= hours.daily_target_secs {
+                // a check-out from anywhere, judged by the hours from before it (at most one poll old; `stop`
+                // recomputes first): below the daily target (a lunch break) the units keep running
+                self.set_units(false);
             }
         }
         if self
@@ -1023,10 +1028,6 @@ impl Daemon {
         } else {
             // a browser wait from an earlier `start` must not reopen it
             self.browser_wait += 1;
-            // only after a check-out that happened (or Zoho already had): still checked in, nothing would restart them
-            if close && written.is_ok() {
-                self.set_units(false);
-            }
             if close {
                 self.browser.close().await
             } else {

@@ -1842,6 +1842,14 @@ fn units_config() -> Config {
     }
 }
 
+/// After a check-out the daemon sent, Zoho's `me` says out (on the next poll here).
+async fn zoho_reports_out(h: &Harness, me: MockGuard) {
+    drop(me);
+    let _out = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    assert_eq!(h.status().await["checked_in"], false);
+}
+
 fn unit_calls(what: &str) -> Vec<String> {
     UNITS.iter().map(|u| format!("{what} {u}")).collect()
 }
@@ -1890,7 +1898,8 @@ async fn units_start_on_first_known_checkin_after_daemon_start() {
 #[tokio::test]
 async fn units_stop_at_checkout_at_or_above_target() {
     for worked in [8 * 3600, 8 * 3600 + 60] {
-        let (h, _me) = stop_after(worked, units_config(), None).await;
+        let (h, me) = stop_after(worked, units_config(), None).await;
+        zoho_reports_out(&h, me).await;
         let all = [unit_calls("start"), unit_calls("stop")].concat();
         eventually("units stopped", || h.units.calls() == all).await;
     }
@@ -1921,7 +1930,8 @@ async fn units_stop_on_non_workday() {
         workdays: vec![],
         ..units_config()
     };
-    let (h, _me) = stop_after(60, cfg, None).await;
+    let (h, me) = stop_after(60, cfg, None).await;
+    zoho_reports_out(&h, me).await;
     let all = [unit_calls("start"), unit_calls("stop")].concat();
     eventually("units stopped", || h.units.calls() == all).await;
 }
@@ -1990,4 +2000,51 @@ async fn units_stay_when_the_checkout_fails() {
     h.status().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(h.units.calls(), unit_calls("start"));
+}
+
+/// Checked in (Cliq session only) for `worked` seconds, then Zoho reports out without a `stop` (the phone).
+async fn phone_checkout_after(worked: i64, cfg: Config) -> Harness {
+    let s = zoho_server().await;
+    mount_entries(&s, serde_json::json!([])).await;
+    let me = mount_me(&s, ME_IN).await;
+    let now = Local.timestamp_opt(1796107680 + worked, 0).unwrap();
+    let h = start(s, cfg, now).await;
+    eventually("units started", || h.units.calls() == unit_calls("start")).await;
+    drop(me);
+    let me = mount_me(&h.server, ME_OUT).await;
+    h.tick(Tick::Poll).await;
+    assert_eq!(h.status().await["checked_in"], false);
+    drop(me);
+    h
+}
+
+#[tokio::test]
+async fn units_stop_on_phone_checkout_at_or_above_target() {
+    for worked in [8 * 3600, 8 * 3600 + 60] {
+        let h = phone_checkout_after(worked, units_config()).await;
+        let all = [unit_calls("start"), unit_calls("stop")].concat();
+        eventually("units stopped", || h.units.calls() == all).await;
+    }
+}
+
+#[tokio::test]
+async fn units_keep_running_after_phone_checkout_below_target() {
+    let h = phone_checkout_after(3600, units_config()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.units.calls(), unit_calls("start"));
+}
+
+#[tokio::test]
+async fn units_first_known_out_is_no_checkout() {
+    // a daemon start while out on a non-workday (target 0, already reached): no check-out was seen, nothing stops
+    let s = zoho_server().await;
+    let _me = mount_me(&s, ME_OUT).await;
+    let cfg = Config {
+        workdays: vec![],
+        ..units_config()
+    };
+    let h = start(s, cfg, monday(10, 0)).await;
+    assert_eq!(h.status().await["hours"]["daily_target_secs"], 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.units.calls().is_empty(), "{:?}", h.units.calls());
 }
